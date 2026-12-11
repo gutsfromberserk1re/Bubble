@@ -33,9 +33,7 @@ struct Grade {
     tint: f32,        // -100 .. +100
     vibrance: f32,    // -100 .. +100
     saturation: f32,  // -100 .. +100
-    // Curve midpoint (0.0..1.0, default 0.5)
-    curve_mid: f32,
-    // Detail & Effect Applier
+    curve_mid: f32,   // 0.0 .. 1.0 (default 0.5)
     texture: f32,     // -100 .. +100
     clarity: f32,     // -100 .. +100
     vignette: f32,    // -100 .. +100
@@ -72,10 +70,10 @@ impl Default for Grade {
 
 #[derive(Clone, Copy, PartialEq)]
 struct CropRect {
-    min_x: f32, // 0.0 .. 1.0
-    min_y: f32, // 0.0 .. 1.0
-    max_x: f32, // 0.0 .. 1.0
-    max_y: f32, // 0.0 .. 1.0
+    min_x: f32,
+    min_y: f32,
+    max_x: f32,
+    max_y: f32,
 }
 
 impl Default for CropRect {
@@ -99,7 +97,7 @@ struct Preset {
 }
 
 const PRESETS: &[Preset] = &[
-    Preset { name: "Reset", grade: Grade { ..Grade::default() } },
+    Preset { name: "Reset", grade: Grade { exposure: 0.0, contrast: 0.0, highlights: 0.0, shadows: 0.0, whites: 0.0, blacks: 0.0, temp: 0.0, tint: 0.0, vibrance: 0.0, saturation: 0.0, curve_mid: 0.5, texture: 0.0, clarity: 0.0, vignette: 0.0, grain: 0.0, halftone: 0.0, scanlines: 0.0, chrome: 0.0 } },
     Preset {
         name: "Alpine Warm",
         grade: Grade {
@@ -153,7 +151,7 @@ fn apply_grade(src: &ImageBuffer<Rgba<u8>, Vec<u8>>, g: &Grade) -> ImageBuffer<R
     let halftone_amt = (g.halftone / 100.0).clamp(0.0, 1.0);
     let scan_amt = (g.scanlines / 100.0).clamp(0.0, 1.0);
     let grain_amt = (g.grain / 100.0).clamp(0.0, 1.0);
-    let vig_amt = g.vignette / 100.0; // negative darkens corners, positive lightens
+    let vig_amt = g.vignette / 100.0;
     let curve_shift = (g.curve_mid - 0.5) * 0.6;
 
     out.par_chunks_mut((w * 4) as usize)
@@ -171,12 +169,10 @@ fn apply_grade(src: &ImageBuffer<Rgba<u8>, Vec<u8>>, g: &Grade) -> ImageBuffer<R
                 let mut b = src_raw[idx + 2] as f32 / 255.0;
                 let a = src_raw[idx + 3];
 
-                // 1. Exposure & White Balance
                 r = r * exp_mult * (1.0 + temp_amt * 0.16 + tint_amt * 0.08);
                 gr = gr * exp_mult * (1.0 - tint_amt * 0.12);
                 b = b * exp_mult * (1.0 - temp_amt * 0.16 + tint_amt * 0.08);
 
-                // 2. Shadows, Highlights, Whites, Blacks
                 let lum = (0.2126 * r + 0.7152 * gr + 0.0722 * b).clamp(0.0, 1.0);
                 let sh_w = (1.0 - lum).powi(2);
                 let hi_w = lum.powi(2);
@@ -192,14 +188,12 @@ fn apply_grade(src: &ImageBuffer<Rgba<u8>, Vec<u8>>, g: &Grade) -> ImageBuffer<R
                 gr += tonal_delta;
                 b += tonal_delta;
 
-                // 3. Tone Curve midtone bow + Contrast & Clarity micro-contrast
                 let curve_bow = 4.0 * lum * (1.0 - lum) * curve_shift;
                 let mid_punch = (lum - 0.5) * clarity_amt * 0.25;
                 r = (r - 0.5) * contrast_mult + 0.5 + curve_bow + mid_punch;
                 gr = (gr - 0.5) * contrast_mult + 0.5 + curve_bow + mid_punch;
                 b = (b - 0.5) * contrast_mult + 0.5 + curve_bow + mid_punch;
 
-                // 4. Y2K Chrome
                 if chrome_amt > 0.001 {
                     let s_curve = |c: f32| {
                         let t = c.clamp(0.0, 1.0);
@@ -211,7 +205,6 @@ fn apply_grade(src: &ImageBuffer<Rgba<u8>, Vec<u8>>, g: &Grade) -> ImageBuffer<R
                     b = s_curve(b) * (1.0 + chrome_amt * 0.08);
                 }
 
-                // 5. Vibrance & Saturation
                 let luma = 0.2126 * r + 0.7152 * gr + 0.0722 * b;
                 let sat_level = (r.max(gr).max(b) - r.min(gr).min(b)).clamp(0.0, 1.0);
                 let eff_sat = (sat_mult + (1.0 - sat_level) * vib_amt).max(0.0);
@@ -219,7 +212,6 @@ fn apply_grade(src: &ImageBuffer<Rgba<u8>, Vec<u8>>, g: &Grade) -> ImageBuffer<R
                 gr = luma + (gr - luma) * eff_sat;
                 b = luma + (b - luma) * eff_sat;
 
-                // 6. Halftone Dots
                 if halftone_amt > 0.01 {
                     let cell = 4.0 + halftone_amt * 7.0;
                     let gx = ((x as f32 % cell) / cell) - 0.5;
@@ -232,7 +224,6 @@ fn apply_grade(src: &ImageBuffer<Rgba<u8>, Vec<u8>>, g: &Grade) -> ImageBuffer<R
                     b *= m;
                 }
 
-                // 7. CRT Scanlines
                 if scan_amt > 0.01 && (y % 3 == 0) {
                     let m = 1.0 - scan_amt * 0.42;
                     r *= m;
@@ -240,7 +231,6 @@ fn apply_grade(src: &ImageBuffer<Rgba<u8>, Vec<u8>>, g: &Grade) -> ImageBuffer<R
                     b *= m;
                 }
 
-                // 8. Film Grain
                 if grain_amt > 0.001 {
                     let mut hv = (x as u32).wrapping_mul(374761393)
                         ^ (y as u32).wrapping_mul(668265263);
@@ -252,7 +242,6 @@ fn apply_grade(src: &ImageBuffer<Rgba<u8>, Vec<u8>>, g: &Grade) -> ImageBuffer<R
                     b += g_add;
                 }
 
-                // 9. Vignette
                 if vig_amt.abs() > 0.001 {
                     let dx = u - 0.5;
                     let dy = v - 0.5;
@@ -310,7 +299,6 @@ struct EditorApp {
     history: Vec<(Grade, CropRect)>,
     redo_stack: Vec<(Grade, CropRect)>,
 
-    // Collapsible right-panel sections
     open_light: bool,
     open_color: bool,
     open_curve: bool,
@@ -480,7 +468,6 @@ impl EditorApp {
     }
 }
 
-/// Lightroom-style single-row slider with label on left, formatted readout on right
 fn lr_slider(
     ui: &mut egui::Ui,
     label: &str,
@@ -553,13 +540,11 @@ impl eframe::App for EditorApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
 
-        // Dropped files
         let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());
         if !dropped.is_empty() {
             self.load_images(dropped, &ctx);
         }
 
-        // Poll graded preview
         if let Ok(graded) = self.rx.try_recv() {
             let (w, h) = graded.dimensions();
             let cimg = ColorImage::from_rgba_unmultiplied([w as usize, h as usize], graded.as_raw());
@@ -569,7 +554,6 @@ impl eframe::App for EditorApp {
             self.hist = compute_histogram(&graded);
         }
 
-        // Shortcuts
         if ctx.input(|i| i.key_pressed(Key::Z) && i.modifiers.command && i.modifiers.shift) {
             self.redo();
         } else if ctx.input(|i| i.key_pressed(Key::Z) && i.modifiers.command) {
@@ -580,7 +564,7 @@ impl eframe::App for EditorApp {
         let (w, h) = (area.width(), area.height());
         let rc = |x: f32, y: f32, ww: f32, hh: f32| Rect::from_min_size(area.min + vec2(x, y), vec2(ww, hh));
         let paint = ui.painter().clone();
-        let hit = |ui: &mut egui::Ui, id: &str, rect: Rect| ui.interact(rect, egui::Id::unique(id), Sense::click());
+        let hit = |ui: &mut egui::Ui, id: &str, rect: Rect| ui.interact(rect, egui::Id::new(id), Sense::click());
 
         let quad = |x0: f32, x1: f32, y0: f32, y1: f32, c0: Color32, c1: Color32, c2: Color32, c3: Color32| {
             let mut m = egui::Mesh::default();
@@ -599,8 +583,7 @@ impl eframe::App for EditorApp {
         quad(area.left(), area.right(), area.top(), area.top() + 300f32.min(h), white(26), white(26), white(2), white(2));
         paint.rect_stroke(area, rad, Stroke::new(1.0, white(50)), StrokeKind::Inside);
 
-        // Window drag & min/close
-        let win_drag = ui.interact(rc(0.0, 0.0, w - 84.0, 34.0), egui::Id::unique("win_drag"), Sense::click_and_drag());
+        let win_drag = ui.interact(rc(0.0, 0.0, w - 84.0, 34.0), egui::Id::new("win_drag"), Sense::click_and_drag());
         if win_drag.drag_started() {
             ctx.send_viewport_cmd(ViewportCommand::StartDrag);
         }
@@ -619,7 +602,6 @@ impl eframe::App for EditorApp {
         paint.rect_filled(bar_rect, 12.0, rgba(32, 36, 40, 215));
         paint.rect_stroke(bar_rect, 12.0, Stroke::new(1.0, white(36)), StrokeKind::Inside);
 
-        // Left: Folder / Open + Filename & EXIF-style line
         let folder_r = Rect::from_min_size(bar_rect.min + vec2(10.0, 9.0), vec2(28.0, 28.0));
         let folder_hit = hit(ui, "open_btn", folder_r);
         if folder_hit.hovered() {
@@ -650,11 +632,10 @@ impl eframe::App for EditorApp {
         paint.text(bar_rect.min + vec2(44.0, 15.0), Align2::LEFT_CENTER, fname, semibold(12.0), Color32::WHITE);
         paint.text(bar_rect.min + vec2(44.0, 31.0), Align2::LEFT_CENTER, meta, sans(10.5), white(130));
 
-        // Center-Right Group: [Crop]  [Before | After]  [Zoom%]  [Undo] [Redo] [Export]
         let group_x = bar_rect.right() - 322.0;
         let cy = bar_rect.center().y;
 
-        // CROP button (strictly left of Before/After)
+        // CROP button (left of Before/After)
         let crop_r = Rect::from_center_size(pos2(group_x + 24.0, cy), vec2(46.0, 24.0));
         let crop_hit = hit(ui, "crop_btn", crop_r);
         if crop_hit.hovered() { ctx.set_cursor_icon(CursorIcon::PointingHand); }
@@ -674,7 +655,7 @@ impl eframe::App for EditorApp {
             self.crop_mode = !self.crop_mode;
         }
 
-        // BEFORE / AFTER pill toggle (immediately right of Crop)
+        // BEFORE / AFTER pill toggle
         let ba_r = Rect::from_center_size(pos2(group_x + 98.0, cy), vec2(86.0, 24.0));
         paint.rect_filled(ba_r, 6.0, white(14));
         paint.rect_stroke(ba_r, 6.0, Stroke::new(1.0, white(28)), StrokeKind::Inside);
@@ -720,7 +701,7 @@ impl eframe::App for EditorApp {
             self.export_image();
         }
 
-        // ---- 3. Right Inspector Panel (Histogram + Light/Color/Curve/Effect) --
+        // ---- 3. Right Inspector Panel --------------------------------------
         let panel_w = 276.0;
         let panel_rect = rc(w - panel_w - 14.0, 14.0, panel_w, h - 28.0);
         paint.rect_filled(panel_rect, 14.0, rgba(30, 34, 38, 220));
@@ -728,8 +709,7 @@ impl eframe::App for EditorApp {
 
         let mut p_ui = ui.new_child(egui::UiBuilder::new().max_rect(panel_rect.shrink(12.0)));
         egui::ScrollArea::vertical().show(&mut p_ui, |ui| {
-            // Live RGB Histogram
-            let (hr, h_resp) = ui.allocate_exact_size(vec2(ui.available_width(), 72.0), Sense::hover());
+            let (hr, _) = ui.allocate_exact_size(vec2(ui.available_width(), 72.0), Sense::hover());
             let hp = ui.painter();
             hp.rect_filled(hr, 8.0, rgba(20, 23, 26, 180));
             hp.rect_stroke(hr, 8.0, Stroke::new(1.0, white(22)), StrokeKind::Inside);
@@ -742,6 +722,7 @@ impl eframe::App for EditorApp {
                 .chain(self.hist.2.iter())
                 .copied()
                 .max()
+                .unwrap_or(0)
                 .max(1) as f32;
 
             let draw_channel = |bins: &[u32; 64], col: Color32| {
@@ -760,11 +741,9 @@ impl eframe::App for EditorApp {
             draw_channel(&self.hist.0, rgba(235, 85, 85, 70));
             draw_channel(&self.hist.1, rgba(85, 220, 120, 70));
             draw_channel(&self.hist.2, rgba(85, 155, 255, 75));
-            let _ = h_resp;
 
             ui.add_space(8.0);
 
-            // Section helper
             let sec_hdr = |ui: &mut egui::Ui, title: &str, open: &mut bool| {
                 let (sr, s_resp) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::click());
                 if s_resp.clicked() { *open = !*open; }
@@ -781,7 +760,6 @@ impl eframe::App for EditorApp {
             let snap_g = self.grade;
             let snap_c = self.crop;
 
-            // LIGHT
             sec_hdr(ui, "Light", &mut self.open_light);
             if self.open_light {
                 lr_slider(ui, "Exposure", &mut self.grade.exposure, -4.0, 4.0, 0.0, |v| format!("{v:+.2}"), &mut self.history, snap_g, snap_c);
@@ -794,7 +772,6 @@ impl eframe::App for EditorApp {
 
             ui.add_space(6.0);
 
-            // COLOR + HSL SWATCHES
             sec_hdr(ui, "Color", &mut self.open_color);
             if self.open_color {
                 lr_slider(ui, "Temp", &mut self.grade.temp, -100.0, 100.0, 0.0, |v| format!("{:.0}K", 5500.0 + v * 20.0), &mut self.history, snap_g, snap_c);
@@ -830,7 +807,6 @@ impl eframe::App for EditorApp {
 
             ui.add_space(6.0);
 
-            // TONE CURVE
             sec_hdr(ui, "Tone Curve", &mut self.open_curve);
             if self.open_curve {
                 let (cr, c_resp) = ui.allocate_exact_size(vec2(ui.available_width(), 96.0), Sense::click_and_drag());
@@ -838,7 +814,6 @@ impl eframe::App for EditorApp {
                 cp.rect_filled(cr, 8.0, rgba(20, 23, 26, 170));
                 cp.rect_stroke(cr, 8.0, Stroke::new(1.0, white(22)), StrokeKind::Inside);
 
-                // Grid lines
                 for k in 1..4 {
                     let f = k as f32 / 4.0;
                     let gx = cr.left() + cr.width() * f;
@@ -881,7 +856,6 @@ impl eframe::App for EditorApp {
 
             ui.add_space(6.0);
 
-            // DETAIL & EFFECT APPLIER
             sec_hdr(ui, "Detail & Effects", &mut self.open_detail);
             if self.open_detail {
                 lr_slider(ui, "Texture", &mut self.grade.texture, -100.0, 100.0, 0.0, |v| format!("{v:+.0}"), &mut self.history, snap_g, snap_c);
@@ -917,8 +891,7 @@ impl eframe::App for EditorApp {
             let disp = sz * fit * self.zoom.clamp(0.25, 3.0);
             let img_r = Rect::from_center_size(stage_rect.center(), disp);
 
-            // Scroll to zoom
-            let stage_hover = ui.interact(stage_rect, egui::Id::unique("stage_hover"), Sense::hover());
+            let stage_hover = ui.interact(stage_rect, egui::Id::new("stage_hover"), Sense::hover());
             if stage_hover.hovered() {
                 let scroll_y = ctx.input(|i| i.smooth_scroll_delta.y);
                 if scroll_y != 0.0 {
@@ -926,11 +899,9 @@ impl eframe::App for EditorApp {
                 }
             }
 
-            // Rounded photo corners matching reference image
             paint.image(tex.id(), img_r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
             paint.rect_stroke(img_r, 12.0, Stroke::new(1.0, white(28)), StrokeKind::Inside);
 
-            // Crop box overlay when Crop is active
             if self.crop_mode {
                 let c_min = pos2(
                     img_r.left() + self.crop.min_x * img_r.width(),
@@ -942,7 +913,6 @@ impl eframe::App for EditorApp {
                 );
                 let crop_box = Rect::from_min_max(c_min, c_max);
 
-                // Dim outside crop
                 paint.rect_filled(img_r, 0.0, rgba(0, 0, 0, 120));
                 paint.image(
                     tex.id(),
@@ -952,7 +922,6 @@ impl eframe::App for EditorApp {
                 );
                 paint.rect_stroke(crop_box, 0.0, Stroke::new(1.5, Color32::WHITE), StrokeKind::Inside);
 
-                // Rule-of-thirds guides
                 for k in 1..3 {
                     let f = k as f32 / 3.0;
                     let vx = crop_box.left() + crop_box.width() * f;
@@ -961,9 +930,8 @@ impl eframe::App for EditorApp {
                     paint.line_segment([pos2(crop_box.left(), hy_line), pos2(crop_box.right(), hy_line)], Stroke::new(0.7, white(90)));
                 }
 
-                // Drag bottom-right corner handle to adjust crop
                 let handle_r = Rect::from_center_size(crop_box.max, vec2(18.0, 18.0));
-                let h_resp = ui.interact(handle_r, egui::Id::unique("crop_se"), Sense::drag());
+                let h_resp = ui.interact(handle_r, egui::Id::new("crop_se"), Sense::drag());
                 if h_resp.hovered() || h_resp.dragged() {
                     ctx.set_cursor_icon(CursorIcon::ResizeNwSe);
                 }
@@ -1024,7 +992,6 @@ impl eframe::App for EditorApp {
             });
         });
 
-        // Sync edits back to filmstrip item & send to background worker
         if let Some(idx) = self.active_idx {
             if let Some(item) = self.filmstrip.get_mut(idx) {
                 item.grade = self.grade;
