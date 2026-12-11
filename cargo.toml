@@ -1,0 +1,26 @@
+[package]
+name = "lumina"
+version = "0.1.0"
+edition = "2021"
+description = "Acrylic-styled Rust + egui photo editor and effect applier"
+
+[dependencies]
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow"] }
+image = "0.25"
+rayon = "1.10"
+rfd = "0.15"
+raw-window-handle = "0.6"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_System_LibraryLoader",
+    "Win32_UI_Controls",
+] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
