@@ -15,7 +15,7 @@ use std::thread;
 
 // ---- Constants & helpers ----------------------------------------------------
 const APP_NAME: &str = "Candela";
-const FROST: (u8, u8, u8, u8) = (0x22, 0x24, 0x28, 0x70);
+const FROST: (u8, u8, u8, u8) = (0xD6, 0xD0, 0xD2, 0x58);
 const ACCENT: Color32 = Color32::from_rgb(82, 168, 255);
 
 static HAS_SEMI: AtomicBool = AtomicBool::new(false);
@@ -813,7 +813,7 @@ fn lr_slider(
         }
     }
 
-    p.text(pos2(rect.left(), rect.center().y), Align2::LEFT_CENTER, label, sans(11.0), white(200));
+    p.text(pos2(rect.left(), rect.center().y), Align2::LEFT_CENTER, label, sans(11.0), white(170));
 
     let cy = rect.center().y;
     if track_r > track_l {
@@ -835,7 +835,7 @@ fn lr_slider(
             );
         }
         let r_thumb = 4.6 + hover_t * 1.0;
-        p.circle(pos2(x_val, cy), r_thumb, rgba(46, 48, 52, 245), Stroke::new(1.3_f32, rgba(232, 232, 236, 255)));
+        p.circle(pos2(x_val, cy), r_thumb, soft(92, 86, 83, 255), Stroke::new(1.2_f32, soft(212, 208, 206, 255)));
     }
 
     let val_col = if (*val - default).abs() > 0.005 { white(235) } else { white(155) };
@@ -879,13 +879,13 @@ impl eframe::App for EditorApp {
             let hit = |ui: &mut egui::Ui, id: &str, rect: Rect| ui.interact(rect, egui::Id::new(id), Sense::click());
 
             // glass tint used by every floating surface (lets the real acrylic show through)
-            let glass_panel = rgba(28, 31, 36, 168);
-            let glass_bar = soft(46, 43, 46, 220);
+            let glass_panel = soft(50, 45, 43, 204);
+            let glass_bar = soft(50, 45, 43, 214);
 
             // ---- 1. Acrylic window shell -------------------------------------------
             let rad = 10.0;
             // neutral and thin, so the Windows acrylic behind does the work
-            paint.rect_filled(area, rad, if self.glass { soft(20, 22, 26, 36) } else { soft(34, 36, 40, 255) });
+            paint.rect_filled(area, rad, if self.glass { soft(255, 250, 250, 60) } else { soft(184, 176, 176, 255) });
             paint.rect_stroke(area, rad, Stroke::new(1.0_f32, white(28)), StrokeKind::Inside);
 
             let win_drag = ui.interact(rc(0.0, 0.0, w, 76.0), egui::Id::new("win_drag"), Sense::click_and_drag());
@@ -929,7 +929,7 @@ impl eframe::App for EditorApp {
                 }
             }
             candle_icon(&paint, rc(16.0, 40.0, 24.0, 24.0));
-            paint.text(area.min + vec2(48.0, 52.0), Align2::LEFT_CENTER, APP_NAME, semibold(13.0), white(245));
+            paint.text(area.min + vec2(48.0, 52.0), Align2::LEFT_CENTER, APP_NAME, semibold(13.0), soft(34, 32, 36, 255));
 
             // ---- 2. Layout --------------------------------------------------------------
             let panel_w = (235.0 * s).clamp(210.0, 270.0);
@@ -1040,11 +1040,12 @@ impl eframe::App for EditorApp {
             let a_hit = hit(ui, "after_btn", after_half);
             if b_hit.hovered() || a_hit.hovered() { ctx.set_cursor_icon(CursorIcon::PointingHand); }
             let sel_half = if self.before_mode { before_half } else { after_half };
-            let sel_x = ctx.animate_value_with_time(egui::Id::new("ba_pill"), sel_half.left() - ba_r.left(), 0.18);
+            let bt = ctx.animate_bool_with_time_and_easing(egui::Id::new("ba_pill"), self.before_mode, 0.12, egui::emath::easing::quadratic_in_out);
+            let sel_x = (1.0 - bt) * (after_half.left() - ba_r.left());
             let pill = Rect::from_min_size(pos2(ba_r.left() + sel_x, ba_r.top()), sel_half.size());
             paint.rect_filled(pill.shrink(2.0), 5.0, soft(255, 255, 255, 52));
-            paint.text(before_half.center(), Align2::CENTER_CENTER, "Before", semibold(11.0), if self.before_mode { white(255) } else { white(150) });
-            paint.text(after_half.center(), Align2::CENTER_CENTER, "After", semibold(11.0), if !self.before_mode { white(255) } else { white(150) });
+            paint.text(before_half.center(), Align2::CENTER_CENTER, "Before", semibold(11.0), mix(Color32::from_gray(165), Color32::WHITE, bt));
+            paint.text(after_half.center(), Align2::CENTER_CENTER, "After", semibold(11.0), mix(Color32::WHITE, Color32::from_gray(165), bt));
             if b_hit.clicked() { self.before_mode = true; }
             if a_hit.clicked() { self.before_mode = false; }
 
@@ -1103,7 +1104,7 @@ impl eframe::App for EditorApp {
                     let hp = ui.painter().clone();
                     for q in 1..4 {
                         let gx = hr.left() + hr.width() * (q as f32 / 4.0);
-                        hp.line_segment([pos2(gx, hr.top()), pos2(gx, hr.bottom())], Stroke::new(0.6_f32, white(12)));
+                        hp.line_segment([pos2(gx, hr.top()), pos2(gx, hr.bottom())], Stroke::new(0.5_f32, soft(255, 255, 255, 9)));
                     }
                     if self.active_idx.is_some() {
                         let smooth = |b: &[u32; 64]| -> [f32; 64] {
@@ -1114,7 +1115,6 @@ impl eframe::App for EditorApp {
                         };
                         let ch = [smooth(&self.hist.0), smooth(&self.hist.1), smooth(&self.hist.2)];
                         // ignore the clipped end bins so one spike can't flatten the whole graph
-                        hp.rect_filled(hr, 3.0, soft(0, 0, 0, 34));
                         let max_c = ch.iter().flat_map(|c| c[2..62].iter()).fold(1.0_f32, |m, &v| m.max(v));
                         let lum: [f32; 64] = std::array::from_fn(|i| ch[0][i].min(ch[1][i]).min(ch[2][i]));
                         let draw_channel = |bins: &[f32; 64], col: Color32, line: Color32| {
@@ -1130,10 +1130,10 @@ impl eframe::App for EditorApp {
                             fill_under(&hp, &pts, hr.bottom(), col);
                             hp.add(Shape::line(pts, Stroke::new(0.9_f32, line)));
                         };
-                        draw_channel(&ch[2], soft(82, 142, 222, 125), soft(120, 175, 250, 220));
-                        draw_channel(&ch[1], soft(92, 178, 122, 90), soft(125, 210, 150, 200));
-                        draw_channel(&ch[0], soft(214, 108, 88, 90), soft(236, 130, 108, 200));
-                        draw_channel(&lum, soft(176, 172, 176, 85), soft(205, 202, 206, 120));
+                        draw_channel(&ch[2], soft(92, 142, 210, 96), soft(132, 176, 236, 170));
+                        draw_channel(&ch[1], soft(108, 168, 128, 66), soft(138, 196, 156, 150));
+                        draw_channel(&ch[0], soft(196, 118, 100, 66), soft(218, 138, 118, 150));
+                        draw_channel(&lum, soft(168, 164, 166, 58), soft(196, 192, 194, 80));
                     }
 
                     let sec_hdr = |ui: &mut egui::Ui, title: &str, open: &mut bool| {
@@ -1151,9 +1151,9 @@ impl eframe::App for EditorApp {
                         p.add(Shape::convex_polygon(tri, col, Stroke::NONE));
                         let up = title.to_uppercase();
                         let tpos = pos2(sr.left() + 13.0, sr.center().y);
-                        p.text(tpos, Align2::LEFT_CENTER, &up, semibold(10.5), white(245));
+                        p.text(tpos, Align2::LEFT_CENTER, &up, semibold(10.5), white(215));
                         if !HAS_SEMI.load(Ordering::Relaxed) {
-                            p.text(tpos + vec2(0.45, 0.0), Align2::LEFT_CENTER, &up, semibold(10.5), white(245));
+                            p.text(tpos + vec2(0.45, 0.0), Align2::LEFT_CENTER, &up, semibold(10.5), white(215));
                         }
                     };
                     let divider = |ui: &mut egui::Ui, before: f32| {
@@ -1163,7 +1163,7 @@ impl eframe::App for EditorApp {
                             paint.rect_filled(
                                 Rect::from_min_max(pos2(panel_rect.left() + 1.0, dr.top()), pos2(panel_rect.right() - 1.0, dr.bottom())),
                                 0.0,
-                                white(24),
+                                white(14),
                             );
                         }
                         ui.add_space(6.0 * s);
@@ -1211,7 +1211,7 @@ impl eframe::App for EditorApp {
                                 }
                             }
                             let adjusted = self.grade.hsl[idx].iter().any(|v| v.abs() > 0.01);
-                            ui.painter().circle_filled(c, 6.0, col);
+                            ui.painter().circle_filled(c, 6.0, mix(col, Color32::from_gray(150), 0.18));
                             if self.selected_hsl == idx {
                                 ui.painter().circle_stroke(c, 8.0, Stroke::new(1.5_f32, Color32::WHITE));
                             } else if adjusted {
@@ -1326,11 +1326,11 @@ impl eframe::App for EditorApp {
                             let yn = curve_eval(&self.grade.curve, xn).clamp(0.0, 1.0);
                             curve_pts.push(pos2(cr.left() + xn * cr.width(), cr.bottom() - yn * cr.height()));
                         }
-                        cp.add(Shape::line(curve_pts, Stroke::new(1.7_f32, white(250))));
+                        cp.add(Shape::line(curve_pts, Stroke::new(1.2_f32, white(170))));
                         for i in 0..self.grade.curve.n {
                             let c = to_scr(self.grade.curve.pts[i]);
                             let fill = if self.curve_sel == i { rgba(244, 244, 246, 255) } else { rgba(46, 48, 52, 245) };
-                            cp.circle(c, 4.2, fill, Stroke::new(1.5_f32, rgba(244, 244, 246, 255)));
+                            cp.circle(c, 4.2, fill, Stroke::new(1.2_f32, soft(212, 208, 206, 255)));
                         }
                     });
 
