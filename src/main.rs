@@ -620,7 +620,9 @@ fn apply_grade(src: &ImageBuffer<Rgba<u8>, Vec<u8>>, g: &Grade) -> ImageBuffer<R
         });
 
     if g.effect != 0 {
-        if let Some(px) = gpu::run(&out, w, h, g.effect as u32) {
+        // a driver panic must not take the preview thread down with it
+        let fx = std::panic::catch_unwind(|| gpu::run(&out, w, h, g.effect as u32)).ok().flatten();
+        if let Some(px) = fx {
             out = px;
         }
     }
@@ -724,11 +726,12 @@ fn dialog_button(ui: &mut egui::Ui, label: &str, r: Rect, primary: bool) -> bool
 // ---- Background Worker & App State -----------------------------------------
 enum WorkerMsg {
     Load(DynamicImage),
-    Grade(Grade),
+    Grade(Grade, bool), // true = quick draft while the mouse is held
 }
 
 struct EditorApp {
     glass: bool,
+    wake: Arc<std::sync::OnceLock<egui::Context>>,
     logo: Option<TextureHandle>,
     filmstrip: Vec<FilmItem>,
     active_idx: Option<usize>,
@@ -746,6 +749,7 @@ struct EditorApp {
 
     grade: Grade,
     last_sent: Grade,
+    sent_draft: bool,
     crop: CropRect,
     crop_mode: bool,
     before_mode: bool,
@@ -775,24 +779,37 @@ impl EditorApp {
         let (tx_job, rx_job) = mpsc::channel::<WorkerMsg>();
         let (tx_done, rx_done) = mpsc::channel::<ImageBuffer<Rgba<u8>, Vec<u8>>>();
 
+        let wake = Arc::new(std::sync::OnceLock::<egui::Context>::new());
+        let worker_wake = wake.clone();
         thread::spawn(move || {
+            let wake = worker_wake;
+            let mut draft_src: Option<ImageBuffer<Rgba<u8>, Vec<u8>>> = None;
             let mut cached: Option<ImageBuffer<Rgba<u8>, Vec<u8>>> = None;
-            while let Ok(mut msg) = rx_job.recv() {
-                while let Ok(newer) = rx_job.try_recv() {
-                    msg = newer;
-                }
-                match msg {
-                    WorkerMsg::Load(img) => cached = Some(img.thumbnail(1400, 1400).to_rgba8()),
-                    WorkerMsg::Grade(g) => {
-                        if let Some(ref src) = cached {
-                            let _ = tx_done.send(apply_grade(src, &g));
+            while let Ok(first) = rx_job.recv() {
+                // skip stale grades, but never a photo load: every later grade depends on it
+                let mut pending = None;
+                for msg in std::iter::once(first).chain(rx_job.try_iter()) {
+                    match msg {
+                        WorkerMsg::Load(img) => {
+                            cached = Some(img.thumbnail(1400, 1400).to_rgba8());
+                            draft_src = Some(img.thumbnail(700, 700).to_rgba8());
+                            pending = None;
                         }
+                        WorkerMsg::Grade(g, draft) => pending = Some((g, draft)),
+                    }
+                }
+                if let Some((g, draft)) = pending {
+                    let Some(src) = (if draft { &draft_src } else { &cached }) else { continue };
+                    let _ = tx_done.send(apply_grade(src, &g));
+                    if let Some(ctx) = wake.get() {
+                        ctx.request_repaint(); // show the result even if the mouse is still
                     }
                 }
             }
         });
 
         Self {
+            wake,
             glass,
             logo: None,
             filmstrip: Vec::new(),
@@ -809,6 +826,7 @@ impl EditorApp {
             hist_shown: [[0.0; 64]; 3],
             grade: Grade::default(),
             last_sent: Grade::default(),
+            sent_draft: false,
             crop: CropRect::default(),
             crop_mode: false,
             before_mode: false,
@@ -905,8 +923,9 @@ impl EditorApp {
                 self.hist = compute_histogram(&preview);
 
                 let _ = self.tx.send(WorkerMsg::Load(dyn_img));
-                let _ = self.tx.send(WorkerMsg::Grade(self.grade));
+                let _ = self.tx.send(WorkerMsg::Grade(self.grade, false));
                 self.last_sent = self.grade;
+                self.sent_draft = false;
 
                 let (fw, fh) = full.dimensions();
                 self.full_res = Some(full);
@@ -1167,7 +1186,8 @@ impl eframe::App for EditorApp {
             self.load_images(dropped, ctx);
         }
 
-        if let Ok(graded) = self.rx.try_recv() {
+        self.wake.get_or_init(|| ctx.clone());
+        if let Some(graded) = self.rx.try_iter().last() {
             let (w, h) = graded.dimensions();
             let cimg = ColorImage::from_rgba_unmultiplied([w as usize, h as usize], graded.as_raw());
             if let Some(ref mut tex) = self.edit_tex {
@@ -1743,7 +1763,7 @@ impl eframe::App for EditorApp {
             let full_w = self.full_res.as_ref().map(|f| f.width() as f32).unwrap_or(1.0);
             let tex_opt = if self.before_mode { self.orig_tex.as_ref() } else { self.edit_tex.as_ref() };
             if let Some(tex) = tex_opt {
-                let sz = tex.size_vec2();
+                let sz = self.orig_tex.as_ref().map_or_else(|| tex.size_vec2(), |t| t.size_vec2());
                 let fit = (stage_rect.width() / sz.x.max(1.0)).min(stage_rect.height() / sz.y.max(1.0));
                 let disp = sz * fit * self.zoom.clamp(0.25, 3.0);
                 let img_r = Rect::from_center_size(stage_rect.center(), disp);
@@ -1975,9 +1995,12 @@ impl eframe::App for EditorApp {
                     item.crop = self.crop;
                 }
             }
-            if self.grade != self.last_sent {
+            // half-size drafts keep up with a drag; the sharp preview follows on release
+            let held = ctx.input(|i| i.pointer.primary_down());
+            if self.grade != self.last_sent || (self.sent_draft && !held) {
                 self.last_sent = self.grade;
-                let _ = self.tx.send(WorkerMsg::Grade(self.grade));
+                self.sent_draft = held;
+                let _ = self.tx.send(WorkerMsg::Grade(self.grade, held));
                 ctx.request_repaint();
             }
         });
