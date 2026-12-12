@@ -52,29 +52,22 @@ fn hv(ctx: &egui::Context, id: &str, on: bool) -> f32 {
     ctx.animate_bool_with_time(egui::Id::new(("hv", id)), on, 0.09)
 }
 
-/// Uses Segoe UI (closest to the reference's system font) when it exists on the machine.
+/// Inter, bundled so it looks the same on every machine.
 fn setup_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
-    let mut changed = false;
-    if let Ok(bytes) = std::fs::read(r"C:\Windows\Fonts\segoeui.ttf") {
-        fonts.font_data.insert("segoe".to_owned(), Arc::new(egui::FontData::from_owned(bytes)));
-        if let Some(f) = fonts.families.get_mut(&FontFamily::Proportional) {
-            f.insert(0, "segoe".to_owned());
-        }
-        changed = true;
-        if let Ok(b2) = std::fs::read(r"C:\Windows\Fonts\seguisb.ttf") {
-            fonts.font_data.insert("segoe_sb".to_owned(), Arc::new(egui::FontData::from_owned(b2)));
-            let mut fam = vec!["segoe_sb".to_owned()];
-            if let Some(p) = fonts.families.get(&FontFamily::Proportional) {
-                fam.extend(p.clone());
-            }
-            fonts.families.insert(FontFamily::Name("semibold".into()), fam);
-            HAS_SEMI.store(true, Ordering::Relaxed);
-        }
+    for (name, bytes) in [
+        ("inter", &include_bytes!("../assets/Inter-Regular.ttf")[..]),
+        ("inter_sb", &include_bytes!("../assets/Inter-SemiBold.ttf")[..]),
+    ] {
+        fonts.font_data.insert(name.to_owned(), Arc::new(egui::FontData::from_static(bytes)));
     }
-    if changed {
-        ctx.set_fonts(fonts);
-    }
+    let base = fonts.families.entry(FontFamily::Proportional).or_default();
+    base.insert(0, "inter".to_owned());
+    let mut semi = vec!["inter_sb".to_owned()];
+    semi.extend(base.iter().cloned());
+    fonts.families.insert(FontFamily::Name("semibold".into()), semi);
+    HAS_SEMI.store(true, Ordering::Relaxed);
+    ctx.set_fonts(fonts);
 }
 
 // NOTE: the default egui font has no glyphs for arrows / triangles / stars, so every icon is drawn as shapes.
@@ -468,7 +461,28 @@ struct FilmItem {
     crop: CropRect,
 }
 
-const EFFECTS: [&str; 10] = ["None", "Mono", "Sepia", "Invert", "Poster", "Grain", "Pixel", "Blur", "Glow", "Chroma"];
+const EFFECTS: [&str; 29] = [
+    "None", "Mono", "Sepia", "Invert", "Poster", "Grain", "Pixel", "Blur", "Glow", "Chroma",
+    "Halation", "CRT", "Fisheye", "Cross Process", "Datamosh", "RGB Split", "Film Burn", "Glitch",
+    "Kaleidoscope", "Prism", "Pixel Sort", "Orton", "Infrared", "ASCII Art", "Ink", "Halftone",
+    "Newsprint", "Silver Gelatin", "CRT Mod",
+];
+const PIXEL_SORT: u8 = 20;
+
+/// Sorts each row's mid-tone runs by brightness. A real sort is far quicker on the CPU than in a shader.
+fn pixel_sort(rgba: &mut [u8], w: u32) {
+    let luma = |p: &[u8; 4]| (p[0] as u32 * 54 + p[1] as u32 * 183 + p[2] as u32 * 19) >> 8;
+    rgba.par_chunks_mut(w as usize * 4).for_each(|row| {
+        let mut px: Vec<[u8; 4]> = row.chunks_exact(4).map(|c| [c[0], c[1], c[2], c[3]]).collect();
+        let inside = |p: &[u8; 4]| p[3] > 8 && (60..225).contains(&luma(p));
+        for run in px.chunk_by_mut(|a, b| inside(a) == inside(b)) {
+            if inside(&run[0]) {
+                run.sort_unstable_by_key(|p| luma(p));
+            }
+        }
+        row.copy_from_slice(px.as_flattened());
+    });
+}
 
 // ---- Image Grading -------------------------------------------------------------
 fn apply_grade(src: &ImageBuffer<Rgba<u8>, Vec<u8>>, g: &Grade) -> ImageBuffer<Rgba<u8>, Vec<u8>> {
@@ -619,7 +633,9 @@ fn apply_grade(src: &ImageBuffer<Rgba<u8>, Vec<u8>>, g: &Grade) -> ImageBuffer<R
             }
         });
 
-    if g.effect != 0 {
+    if g.effect == PIXEL_SORT {
+        pixel_sort(&mut out, w);
+    } else if g.effect != 0 {
         // a driver panic must not take the preview thread down with it
         let fx = std::panic::catch_unwind(|| gpu::run(&out, w, h, g.effect as u32)).ok().flatten();
         if let Some(px) = fx {
@@ -732,6 +748,11 @@ enum WorkerMsg {
 struct EditorApp {
     glass: bool,
     wake: Arc<std::sync::OnceLock<egui::Context>>,
+    thumbs: Vec<Option<TextureHandle>>,
+    thumb_asked: [bool; EFFECTS.len()],
+    thumb_tx: Sender<u8>,
+    thumb_rx: Receiver<(u8, ImageBuffer<Rgba<u8>, Vec<u8>>)>,
+    fx_rect: Rect,
     logo: Option<TextureHandle>,
     filmstrip: Vec<FilmItem>,
     active_idx: Option<usize>,
@@ -808,7 +829,25 @@ impl EditorApp {
             }
         });
 
+        let (thumb_tx, thumb_jobs) = mpsc::channel::<u8>();
+        let (thumb_done, thumb_rx) = mpsc::channel();
+        let thumb_wake = wake.clone();
+        thread::spawn(move || {
+            let src = image::load_from_memory(include_bytes!("../assets/thumb.png")).expect("bundled thumbnail").to_rgba8();
+            while let Ok(effect) = thumb_jobs.recv() {
+                let _ = thumb_done.send((effect, apply_grade(&src, &Grade { effect, ..Grade::default() })));
+                if let Some(ctx) = thumb_wake.get() {
+                    ctx.request_repaint();
+                }
+            }
+        });
+
         Self {
+            thumbs: vec![None; EFFECTS.len()],
+            thumb_asked: [false; EFFECTS.len()],
+            thumb_tx,
+            thumb_rx,
+            fx_rect: Rect::NOTHING,
             wake,
             glass,
             logo: None,
@@ -1089,7 +1128,7 @@ impl EditorApp {
             if path.extension().is_none() {
                 path.set_extension(ext);
             }
-            let gpu_ok = self.grade.effect == 0 || gpu::run(&[0; 4], 1, 1, 0).is_some();
+            let gpu_ok = self.grade.effect == 0 || self.grade.effect == PIXEL_SORT || gpu::run(&[0; 4], 1, 1, 0).is_some();
             let result = if gpu_ok { encode(full, &self.grade, self.crop, o).map_err(|e| e.to_string()) } else { Err("no usable GPU for this effect".into()) };
             let result = result
                 .and_then(|bytes| std::fs::write(&path, bytes).map_err(|e| e.to_string()));
@@ -1187,6 +1226,12 @@ impl eframe::App for EditorApp {
         }
 
         self.wake.get_or_init(|| ctx.clone());
+        while let Ok((i, img)) = self.thumb_rx.try_recv() {
+            let size = [img.width() as usize, img.height() as usize];
+            let cimg = ColorImage::from_rgba_unmultiplied(size, img.as_raw());
+            self.thumbs[i as usize] = Some(ctx.load_texture(format!("fx{i}"), cimg, smooth_tex()));
+        }
+
         if let Some(graded) = self.rx.try_iter().last() {
             let (w, h) = graded.dimensions();
             let cimg = ColorImage::from_rgba_unmultiplied([w as usize, h as usize], graded.as_raw());
@@ -1771,7 +1816,7 @@ impl eframe::App for EditorApp {
                 self.photo_rect = img_r;
 
                 let stage_hover = ui.interact(stage_rect, egui::Id::new("stage_hover"), Sense::hover());
-                if stage_hover.hovered() {
+                if stage_hover.hovered() && !ctx.input(|i| i.pointer.hover_pos()).is_some_and(|p| self.fx_rect.contains(p)) {
                     let scroll_y = ctx.input(|i| i.smooth_scroll_delta.y);
                     if scroll_y != 0.0 {
                         self.zoom = (self.zoom * (1.0 + scroll_y * 0.0015)).clamp(0.25, 3.0);
@@ -1948,16 +1993,17 @@ impl eframe::App for EditorApp {
                 }
             }
 
-            // ---- auto-hiding effects panel on the left
-            let fx_h = EFFECTS.len() as f32 * 48.0 + 40.0;
-            let fx_final = Rect::from_min_size(pos2(area.left() + 14.0, area.top() + (h - fx_h) * 0.5), vec2(116.0, fx_h));
-            let was_open: bool = ctx.data(|d| d.get_temp(egui::Id::new("fx_was"))).unwrap_or(false);
+            // ---- auto-hiding effects strip on the left
+            let pitch = 76.0;
+            let fx_h = (EFFECTS.len() as f32 * pitch + 50.0).min(h - 120.0);
+            let fx_final = Rect::from_min_size(pos2(area.left() + 14.0, area.top() + 72.0), vec2(116.0, fx_h));
+            let was_open = self.fx_rect.is_positive();
             let zone = Rect::from_min_max(
                 pos2(area.left(), fx_final.top()),
                 pos2(if was_open { fx_final.right() + 12.0 } else { area.left() + 56.0 }, fx_final.bottom()),
             );
             let want = ctx.input(|i| i.pointer.hover_pos()).is_some_and(|p| zone.contains(p));
-            ctx.data_mut(|d| d.insert_temp(egui::Id::new("fx_was"), want));
+            self.fx_rect = if want { zone } else { Rect::NOTHING };
             let t = ctx.animate_bool_with_time(egui::Id::new("fx_vis"), want, 0.22);
             let t = t * t * (3.0 - 2.0 * t);
             if t < 0.98 {
@@ -1966,24 +2012,59 @@ impl eframe::App for EditorApp {
             }
             if t > 0.01 {
                 let fr = fx_final.translate(vec2((t - 1.0) * 140.0, 0.0));
-                paint.rect_filled(fr, 14.0, glass_bar.gamma_multiply(t));
-                paint.text(pos2(fr.center().x, fr.top() + 20.0), Align2::CENTER_CENTER, if gpu::failed() { "NO GPU" } else { "EFFECTS" }, semibold(11.5), white(215).gamma_multiply(t));
-                for (i, name) in EFFECTS.iter().enumerate() {
-                    let tile = Rect::from_min_size(pos2(fr.left() + 9.0, fr.top() + 36.0 + i as f32 * 48.0), vec2(98.0, 42.0));
-                    let mut hovered = false;
-                    if t > 0.7 {
-                        let resp = ui.interact(tile, egui::Id::new(("fx", i)), Sense::click());
-                        hovered = resp.hovered();
-                        if hovered { ctx.set_cursor_icon(CursorIcon::PointingHand); }
-                        if resp.clicked() && self.active_idx.is_some() && self.grade.effect != i as u8 {
-                            self.history.push((self.grade, self.crop));
-                            self.grade.effect = i as u8;
-                        }
+                paint.rect_filled(fr, 16.0, glass_bar.gamma_multiply(t));
+                // sparkle icon
+                let c = pos2(fr.left() + 25.0, fr.top() + 22.0);
+                for (o, r) in [(vec2(0.0, 1.0), 7.0_f32), (vec2(8.0, -5.0), 3.5)] {
+                    let p = c + o;
+                    for d in [vec2(r, 0.0), vec2(0.0, r), vec2(-r, 0.0), vec2(0.0, -r)] {
+                        let side = vec2(-d.y, d.x) * 0.22;
+                        paint.add(Shape::convex_polygon(vec![p + d, p + side, p - side], white(235).gamma_multiply(t), Stroke::NONE));
                     }
-                    let on = self.grade.effect == i as u8;
-                    paint.rect_filled(tile, 7.0, tint(if on { 40 } else if hovered { 22 } else { 8 }).gamma_multiply(t));
-                    paint.text(tile.center(), Align2::CENTER_CENTER, *name, semibold(12.5), white(if on { 255 } else { 175 }).gamma_multiply(t));
                 }
+                let title = if gpu::failed() { "No GPU" } else { "Effects" };
+                paint.text(pos2(fr.left() + 41.0, fr.top() + 22.0), Align2::LEFT_CENTER, title, semibold(13.0), white(240).gamma_multiply(t));
+
+                let list = Rect::from_min_max(pos2(fr.left(), fr.top() + 40.0), pos2(fr.right(), fr.bottom() - 8.0));
+                let mut child = ui.new_child(egui::UiBuilder::new().id_salt("fx_list").max_rect(list));
+                child.set_clip_rect(list);
+                child.set_opacity(t);
+                egui::ScrollArea::vertical()
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                    .show(&mut child, |ui| {
+                        ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+                        for (i, name) in EFFECTS.iter().enumerate() {
+                            let (row, resp) = ui.allocate_exact_size(vec2(list.width(), pitch), Sense::click());
+                            if !ui.is_rect_visible(row) {
+                                continue; // off screen: neither rendered nor drawn
+                            }
+                            if resp.hovered() { ui.ctx().set_cursor_icon(CursorIcon::PointingHand); }
+                            if resp.clicked() && self.active_idx.is_some() && self.grade.effect != i as u8 {
+                                self.history.push((self.grade, self.crop));
+                                self.grade.effect = i as u8;
+                            }
+                            let p = ui.painter();
+                            let on = self.grade.effect == i as u8;
+                            let card = row.shrink2(vec2(10.0, 2.0));
+                            if on || resp.hovered() {
+                                p.rect_filled(card, 10.0, tint(if on { 26 } else { 14 }));
+                            }
+                            if on {
+                                p.rect_stroke(card, 10.0, Stroke::new(1.5_f32, white(190)), StrokeKind::Inside);
+                            }
+                            let pic = Rect::from_center_size(pos2(row.center().x, row.top() + 29.0), vec2(72.0, 46.0));
+                            p.rect_filled(pic, 8.0, rgba(0, 0, 0, 45));
+                            if let Some(tex) = &self.thumbs[i] {
+                                let side = Rect::from_center_size(pic.center(), vec2(44.0, 44.0));
+                                let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+                                p.image(tex.id(), side, uv, Color32::WHITE);
+                            } else if !self.thumb_asked[i] {
+                                self.thumb_asked[i] = true;
+                                let _ = self.thumb_tx.send(i as u8);
+                            }
+                            p.text(pos2(row.center().x, row.top() + 63.0), Align2::CENTER_CENTER, *name, sans(11.0), white(if on { 255 } else { 200 }));
+                        }
+                    });
             }
 
             self.export_dialog(ctx);
@@ -1997,7 +2078,9 @@ impl eframe::App for EditorApp {
             }
             // half-size drafts keep up with a drag; the sharp preview follows on release
             let held = ctx.input(|i| i.pointer.primary_down());
-            if self.grade != self.last_sent || (self.sent_draft && !held) {
+            // nothing to draw while minimised, so don't render; the change is sent on restore
+            let hidden = ctx.input(|i| i.viewport().minimized == Some(true));
+            if !hidden && (self.grade != self.last_sent || (self.sent_draft && !held)) {
                 self.last_sent = self.grade;
                 self.sent_draft = held;
                 let _ = self.tx.send(WorkerMsg::Grade(self.grade, held));
