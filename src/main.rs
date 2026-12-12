@@ -136,29 +136,40 @@ fn round_line(p: &Painter, pts: Vec<Pos2>, col: Color32) {
     p.add(Shape::line(pts, Stroke::new(1.6_f32, col)));
 }
 
-/// U-turn arrow for undo; `flip` mirrors it for redo.
-fn curl_arrow(p: &Painter, c: Pos2, flip: bool, col: Color32) {
-    let s = if flip { -1.0 } else { 1.0 };
-    let at = |x: f32, y: f32| pos2(c.x + s * x, c.y + y);
-    let mut path = vec![at(-6.0, -2.0)];
-    for i in 0..=12 {
-        let a = (-90.0 + 15.0 * i as f32).to_radians();
-        path.push(at(2.0 + 3.5 * a.cos(), 1.5 + 3.5 * a.sin()));
-    }
-    path.push(at(-1.5, 5.0));
-    round_line(p, path, col);
-    round_line(p, vec![at(-2.5, -5.5), at(-6.0, -2.0), at(-2.5, 1.5)], col);
+/// Arrowhead whose tip sits at `tip`, pointing along `dir`.
+fn arrow_head(p: &Painter, tip: Pos2, dir: egui::Vec2, size: f32, col: Color32) {
+    let d = dir.normalized();
+    let n = vec2(-d.y, d.x);
+    let (c, s) = (0.8_f32, 0.6_f32); // ~37 degrees
+    round_line(p, vec![tip - (d * c + n * s) * size, tip, tip - (d * c - n * s) * size], col);
 }
 
-/// Open circle turning anticlockwise.
+/// Undo: a hook that leaves the arrowhead and loops back below it; `flip` mirrors it for redo.
+fn curl_arrow(p: &Painter, c: Pos2, flip: bool, col: Color32) {
+    let sx = if flip { -1.0 } else { 1.0 };
+    let at = |x: f32, y: f32| pos2(c.x + sx * x, c.y + y - 2.5);
+    let (cx, cy, r) = (1.5_f32, 2.5_f32, 3.5_f32);
+    let mut path = vec![at(-5.5, -1.0), at(cx, -1.0)];
+    for i in 1..=10 {
+        let a = (-90.0 + 18.0 * i as f32).to_radians();
+        path.push(at(cx + r * a.cos(), cy + r * a.sin()));
+    }
+    path.push(at(-3.5, 6.0));
+    round_line(p, path, col);
+    arrow_head(p, at(-5.5, -1.0), vec2(-sx, 0.0), 3.6, col);
+}
+
+/// Reset: nearly-closed circle with a tangent arrowhead, turning anticlockwise.
 fn reset_icon(p: &Painter, c: Pos2, col: Color32) {
+    let r = 5.0_f32;
     let at = |deg: f32| {
         let a = deg.to_radians();
-        c + vec2(a.cos(), a.sin()) * 5.5
+        c + vec2(a.cos(), a.sin()) * r
     };
-    round_line(p, (0..=28).map(|i| at(180.0 - i as f32 / 28.0 * 320.0)).collect(), col);
-    let tip = at(-140.0);
-    round_line(p, vec![tip + vec2(0.0, -3.6), tip, tip + vec2(3.6, 0.0)], col);
+    let end = 50.0_f32;
+    round_line(p, (0..=26).map(|i| at(-50.0 - i as f32 / 26.0 * 260.0)).collect(), col);
+    let a = end.to_radians();
+    arrow_head(p, at(end), vec2(a.sin(), -a.cos()), 3.4, col);
 }
 
 fn folder_icon(p: &Painter, c: Pos2, col: Color32) {
@@ -1364,10 +1375,6 @@ impl eframe::App for EditorApp {
 
             let win_drag = ui.interact(rc(0.0, 0.0, w, 76.0), egui::Id::new("win_drag"), Sense::click_and_drag());
             let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
-            // hand the drag to the OS on the press itself, without waiting for the pointer to travel
-            if win_drag.hovered() && ctx.input(|i| i.pointer.primary_pressed()) {
-                ctx.send_viewport_cmd(ViewportCommand::StartDrag);
-            }
 
             // macOS traffic lights, glyphs appear when the group is hovered
             let group = rc(w - 78.0, 6.0, 68.0, 24.0);
@@ -1409,7 +1416,7 @@ impl eframe::App for EditorApp {
                 let img = ColorImage::from_rgba_unmultiplied([128, 128], icon_rgba(128).as_raw());
                 ctx.load_texture("logo", img, smooth_tex())
             });
-            egui::Image::new((logo.id(), vec2(32.0, 32.0))).paint_at(ui, rc(14.0, 14.0, 32.0, 32.0));
+            egui::Image::new((logo.id(), vec2(44.0, 44.0))).paint_at(ui, rc(11.0, 10.0, 44.0, 44.0));
 
             // ---- 2. Layout --------------------------------------------------------------
             let panel_w = (235.0 * s).clamp(210.0, 270.0);
@@ -1433,6 +1440,15 @@ impl eframe::App for EditorApp {
                 pos2((stage_left + (stage_w - bar_w) * 0.5).max(bar_min_x), area.top() + 28.0),
                 vec2(bar_w, 42.0),
             );
+            // Hand the drag to the OS only once the pointer actually moves, and never from the toolbar
+            // or inspector. Starting it on the press made rapid clicks (Before / After) look like a
+            // title-bar double-click, which the OS answered by maximising or minimising the window.
+            if win_drag.drag_started() {
+                let origin = ctx.input(|i| i.pointer.press_origin());
+                if !origin.is_some_and(|o| bar_rect.expand(6.0).contains(o) || panel_rect.contains(o)) {
+                    ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+                }
+            }
             paint.add(shadow.as_shape(bar_rect, 12.0));
             paint.rect_filled(bar_rect, 12.0, glass_bar);
             let cy = bar_rect.center().y;
@@ -1713,12 +1729,16 @@ impl eframe::App for EditorApp {
                     sec_hdr(ui, "Color Grading", &mut self.open_wheels);
                     collapse(ui, "wheels", self.open_wheels, |ui| {
                         let wfull = ui.available_width();
-                        let (top, _) = ui.allocate_exact_size(vec2(wfull, 20.0), Sense::hover());
-                        let reset_r = Rect::from_min_max(pos2(top.right() - 52.0, top.top()), top.max);
+                        let (top, _) = ui.allocate_exact_size(vec2(wfull, 22.0), Sense::hover());
+                        let reset_r = Rect::from_min_max(pos2(top.right() - 66.0, top.top()), top.max);
                         let reset = ui.interact(reset_r, egui::Id::new("wheel_reset"), Sense::click());
-                        let col = white(if reset.hovered() { 240 } else { 140 });
-                        reset_icon(ui.painter(), pos2(reset_r.left() + 8.0, reset_r.center().y), col);
-                        ui.painter().text(pos2(top.right(), reset_r.center().y), Align2::RIGHT_CENTER, "Reset", sans(11.0), col);
+                        let dirty = self.grade.wheels != [[0.0; 2]; 3];
+                        if reset.hovered() && dirty { ui.ctx().set_cursor_icon(CursorIcon::PointingHand); }
+                        let ht = hv(ui.ctx(), "wheel_reset", reset.hovered() && dirty);
+                        ui.painter().rect_filled(reset_r, 7.0, tint(lerp_a(0, 24, ht)));
+                        let col = white(if !dirty { 70 } else { lerp_a(180, 250, ht) });
+                        reset_icon(ui.painter(), pos2(reset_r.left() + 13.0, reset_r.center().y), col);
+                        ui.painter().text(pos2(reset_r.right() - 9.0, reset_r.center().y), Align2::RIGHT_CENTER, "Reset", semibold(11.0), col);
                         if reset.clicked() && self.grade.wheels != [[0.0; 2]; 3] {
                             self.history.push((self.grade, self.crop));
                             self.grade.wheels = [[0.0; 2]; 3];
@@ -2149,6 +2169,10 @@ impl eframe::App for EditorApp {
                                 self.grade.effect = i as u8;
                                 self.grade.strength = 1;
                             }
+                            if resp.clicked() && self.fx_sub.is_some() {
+                                // an open variant strip follows whichever effect was picked
+                                self.fx_sub = if i != 0 { Some(i as u8) } else { None };
+                            }
                             if resp.secondary_clicked() && i != 0 {
                                 self.fx_sub = if self.fx_sub == Some(i as u8) { None } else { Some(i as u8) };
                             }
@@ -2170,7 +2194,9 @@ impl eframe::App for EditorApp {
                 let e = self.fx_sub_shown as usize;
                 let slide = 1.0 - (1.0 - st).powi(3);
                 let fade = (st * 1.5).min(1.0) * t;
-                let sr = Rect::from_min_size(pos2(fx_final.right() + 8.0 - (1.0 - slide) * 22.0, fx_final.top() + 56.0), vec2(120.0, 3.0 * pitch + 46.0));
+                let sub_h = 3.0 * pitch + 46.0;
+                let sub_top = (fx_final.center().y - sub_h * 0.5).clamp(area.top() + 8.0, (area.bottom() - sub_h - 8.0).max(area.top() + 8.0));
+                let sr = Rect::from_min_size(pos2(fx_final.right() + 8.0 - (1.0 - slide) * 22.0, sub_top), vec2(120.0, sub_h));
                 paint.rect_filled(sr, 16.0, glass_bar.gamma_multiply(fade));
                 paint.text(pos2(sr.center().x, sr.top() + 20.0), Align2::CENTER_CENTER, EFFECTS[e], semibold(12.0), white(240).gamma_multiply(fade));
                 for level in 0..3usize {
