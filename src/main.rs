@@ -15,13 +15,17 @@ use std::thread;
 
 // ---- Constants & helpers ----------------------------------------------------
 const APP_NAME: &str = "Candela";
-const FROST: (u8, u8, u8, u8) = (0x46, 0x3E, 0x40, 0x80);
+const FROST: (u8, u8, u8, u8) = (0x22, 0x24, 0x28, 0x70);
 const ACCENT: Color32 = Color32::from_rgb(82, 168, 255);
 
 static HAS_SEMI: AtomicBool = AtomicBool::new(false);
 
 fn white(a: u8) -> Color32 { Color32::from_white_alpha(a) }
 fn rgba(r: u8, g: u8, b: u8, a: u8) -> Color32 { Color32::from_rgba_unmultiplied(r, g, b, a) }
+fn soft(r: u8, g: u8, b: u8, a: u8) -> Color32 {
+    let m = |c: u8| (c as u16 * a as u16 / 255) as u8;
+    Color32::from_rgba_premultiplied(m(r), m(g), m(b), a)
+}
 fn sans(size: f32) -> FontId { FontId::new(size, FontFamily::Proportional) }
 fn semibold(size: f32) -> FontId {
     if HAS_SEMI.load(Ordering::Relaxed) {
@@ -876,25 +880,12 @@ impl eframe::App for EditorApp {
 
             // glass tint used by every floating surface (lets the real acrylic show through)
             let glass_panel = rgba(28, 31, 36, 168);
-            let glass_bar = rgba(28, 31, 36, 186);
+            let glass_bar = soft(46, 43, 46, 220);
 
             // ---- 1. Acrylic window shell -------------------------------------------
             let rad = 10.0;
-            let a = if self.glass { 1.0 } else { 3.0 };
-            paint.rect_filled(area, rad, rgba(26, 24, 30, if self.glass { 20 } else { 255 }));
-            let mut bg = egui::Mesh::default();
-            let tints = [
-                (area.left_top(), rgba(150, 140, 172, (34.0 * a) as u8)),
-                (area.right_top(), rgba(188, 160, 150, (30.0 * a) as u8)),
-                (area.right_bottom(), rgba(120, 84, 62, (44.0 * a) as u8)),
-                (area.left_bottom(), rgba(74, 62, 74, (40.0 * a) as u8)),
-            ];
-            for (pos, col) in tints {
-                bg.colored_vertex(pos, col);
-            }
-            bg.add_triangle(0, 1, 2);
-            bg.add_triangle(0, 2, 3);
-            paint.add(Shape::mesh(bg));
+            // neutral and thin, so the Windows acrylic behind does the work
+            paint.rect_filled(area, rad, if self.glass { soft(20, 22, 26, 36) } else { soft(34, 36, 40, 255) });
             paint.rect_stroke(area, rad, Stroke::new(1.0_f32, white(28)), StrokeKind::Inside);
 
             let win_drag = ui.interact(rc(0.0, 0.0, w, 76.0), egui::Id::new("win_drag"), Sense::click_and_drag());
@@ -957,10 +948,10 @@ impl eframe::App for EditorApp {
 
             // ---- 4. Top bar (three clusters with real breathing room) --------------------
             let bar_min_x = area.left() + 128.0;
-            let bar_w = (stage_w * 0.88).clamp(700.0, 860.0).min(stage_right - bar_min_x);
+            let bar_w = 640.0_f32.min(stage_right - bar_min_x);
             let bar_rect = Rect::from_min_size(
                 pos2((stage_left + (stage_w - bar_w) * 0.5).max(bar_min_x), area.top() + 28.0),
-                vec2(bar_w, 46.0),
+                vec2(bar_w, 42.0),
             );
             paint.add(shadow.as_shape(bar_rect, 12.0));
             paint.rect_filled(bar_rect, 12.0, glass_bar);
@@ -1010,7 +1001,7 @@ impl eframe::App for EditorApp {
             let mid_w = 30.0 + 14.0 + 108.0 + 14.0 + 44.0;
             let mid_left = left_end + ((undo_r.left() - left_end) - mid_w) * 0.5;
             let crop_r = Rect::from_min_size(pos2(mid_left, cy - 15.0), vec2(30.0, 30.0));
-            let ba_r = Rect::from_min_size(pos2(crop_r.right() + 14.0, cy - 15.0), vec2(108.0, 30.0));
+            let ba_r = Rect::from_min_size(pos2(crop_r.right() + 14.0, cy - 15.0), vec2(108.0, 26.0)) .translate(vec2(0.0, 2.0));
             let zoom_c = pos2(ba_r.right() + 14.0 + 22.0, cy);
 
             // crop
@@ -1042,7 +1033,7 @@ impl eframe::App for EditorApp {
             }
 
             // before / after
-            paint.rect_filled(ba_r, 8.0, white(14));
+            paint.rect_filled(ba_r, 7.0, soft(255, 255, 255, 16));
             let before_half = Rect::from_min_max(ba_r.min, pos2(ba_r.center().x, ba_r.max.y));
             let after_half = Rect::from_min_max(pos2(ba_r.center().x, ba_r.min.y), ba_r.max);
             let b_hit = hit(ui, "before_btn", before_half);
@@ -1051,7 +1042,7 @@ impl eframe::App for EditorApp {
             let sel_half = if self.before_mode { before_half } else { after_half };
             let sel_x = ctx.animate_value_with_time(egui::Id::new("ba_pill"), sel_half.left() - ba_r.left(), 0.18);
             let pill = Rect::from_min_size(pos2(ba_r.left() + sel_x, ba_r.top()), sel_half.size());
-            paint.rect_filled(pill.shrink(2.5), 6.0, white(52));
+            paint.rect_filled(pill.shrink(2.0), 5.0, soft(255, 255, 255, 52));
             paint.text(before_half.center(), Align2::CENTER_CENTER, "Before", semibold(11.0), if self.before_mode { white(255) } else { white(150) });
             paint.text(after_half.center(), Align2::CENTER_CENTER, "After", semibold(11.0), if !self.before_mode { white(255) } else { white(150) });
             if b_hit.clicked() { self.before_mode = true; }
@@ -1090,7 +1081,7 @@ impl eframe::App for EditorApp {
             let e_hit = hit(ui, "exp_btn", exp_r);
             let et = hv(ctx, "export", e_hit.hovered());
             if e_hit.hovered() { ctx.set_cursor_icon(CursorIcon::PointingHand); }
-            paint.rect_filled(exp_r, 8.0, white(lerp_a(38, 64, et)));
+            paint.rect_filled(exp_r, 8.0, soft(255, 255, 255, lerp_a(28, 56, et)));
             paint.text(exp_r.center(), Align2::CENTER_CENTER, "Export", semibold(11.0), white(250));
             if e_hit.clicked() {
                 self.export_image();
@@ -1123,6 +1114,7 @@ impl eframe::App for EditorApp {
                         };
                         let ch = [smooth(&self.hist.0), smooth(&self.hist.1), smooth(&self.hist.2)];
                         // ignore the clipped end bins so one spike can't flatten the whole graph
+                        hp.rect_filled(hr, 3.0, soft(0, 0, 0, 34));
                         let max_c = ch.iter().flat_map(|c| c[2..62].iter()).fold(1.0_f32, |m, &v| m.max(v));
                         let lum: [f32; 64] = std::array::from_fn(|i| ch[0][i].min(ch[1][i]).min(ch[2][i]));
                         let draw_channel = |bins: &[f32; 64], col: Color32, line: Color32| {
@@ -1138,10 +1130,10 @@ impl eframe::App for EditorApp {
                             fill_under(&hp, &pts, hr.bottom(), col);
                             hp.add(Shape::line(pts, Stroke::new(0.9_f32, line)));
                         };
-                        draw_channel(&ch[2], rgba(88, 140, 230, 68), rgba(110, 165, 245, 190));
-                        draw_channel(&ch[1], rgba(90, 190, 130, 52), rgba(115, 205, 150, 170));
-                        draw_channel(&ch[0], rgba(215, 105, 90, 52), rgba(230, 125, 105, 170));
-                        draw_channel(&lum, rgba(190, 190, 196, 36), rgba(210, 210, 216, 90));
+                        draw_channel(&ch[2], soft(82, 142, 222, 125), soft(120, 175, 250, 220));
+                        draw_channel(&ch[1], soft(92, 178, 122, 90), soft(125, 210, 150, 200));
+                        draw_channel(&ch[0], soft(214, 108, 88, 90), soft(236, 130, 108, 200));
+                        draw_channel(&lum, soft(176, 172, 176, 85), soft(205, 202, 206, 120));
                     }
 
                     let sec_hdr = |ui: &mut egui::Ui, title: &str, open: &mut bool| {
