@@ -1,5 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod gpu;
+
 use eframe::egui::{
     self, Align2, Color32, ColorImage, CursorIcon, FontFamily, FontId, Key, Painter, Pos2, Rect,
     Sense, Shape, Stroke, StrokeKind, TextureHandle, TextureOptions, ViewportBuilder,
@@ -466,7 +468,7 @@ struct FilmItem {
     crop: CropRect,
 }
 
-const EFFECTS: [&str; 7] = ["None", "Mono", "Sepia", "Invert", "Poster", "Grain", "Pixel"];
+const EFFECTS: [&str; 10] = ["None", "Mono", "Sepia", "Invert", "Poster", "Grain", "Pixel", "Blur", "Glow", "Chroma"];
 
 // ---- Image Grading -------------------------------------------------------------
 fn apply_grade(src: &ImageBuffer<Rgba<u8>, Vec<u8>>, g: &Grade) -> ImageBuffer<Rgba<u8>, Vec<u8>> {
@@ -511,14 +513,7 @@ fn apply_grade(src: &ImageBuffer<Rgba<u8>, Vec<u8>>, g: &Grade) -> ImageBuffer<R
 
             for x in 0..w as usize {
                 let u = x as f32 / w.max(1) as f32;
-                let mut idx = row_offset + x * 4;
-                let long = w.max(h) as usize;
-                if g.effect == 6 {
-                    let block = (long / 96).max(2);
-                    let sx = (x / block * block + block / 2).min(w as usize - 1);
-                    let sy = (y / block * block + block / 2).min(h as usize - 1);
-                    idx = (sy * w as usize + sx) * 4;
-                }
+                let idx = row_offset + x * 4;
 
                 let mut r = src_raw[idx] as f32 / 255.0;
                 let mut gr = src_raw[idx + 1] as f32 / 255.0;
@@ -616,26 +611,6 @@ fn apply_grade(src: &ImageBuffer<Rgba<u8>, Vec<u8>>, g: &Grade) -> ImageBuffer<R
                     b *= factor;
                 }
 
-                let l = 0.2126 * r + 0.7152 * gr + 0.0722 * b;
-                match g.effect {
-                    1 => (r, gr, b) = (l, l, l),
-                    2 => (r, gr, b) = (l * 1.08 + 0.05, l * 0.95 + 0.02, l * 0.74),
-                    3 => (r, gr, b) = (1.0 - r, 1.0 - gr, 1.0 - b),
-                    4 => {
-                        let step = |v: f32| (v.clamp(0.0, 1.0) * 4.0).round() / 4.0;
-                        (r, gr, b) = (step(r), step(gr), step(b));
-                    }
-                    5 => {
-                        // sized from the image, so the preview matches the export
-                        let cell = (long / 900).max(1);
-                        let mut n = ((x / cell) as u32).wrapping_mul(374_761_393) ^ ((y / cell) as u32).wrapping_mul(668_265_263);
-                        n = (n ^ (n >> 13)).wrapping_mul(1_274_126_177);
-                        let d = ((n >> 24) as f32 / 255.0 - 0.5) * 0.18;
-                        (r, gr, b) = (r + d, gr + d, b + d);
-                    }
-                    _ => {}
-                }
-
                 let dst = x * 4;
                 row[dst] = (r.clamp(0.0, 1.0) * 255.0) as u8;
                 row[dst + 1] = (gr.clamp(0.0, 1.0) * 255.0) as u8;
@@ -643,6 +618,12 @@ fn apply_grade(src: &ImageBuffer<Rgba<u8>, Vec<u8>>, g: &Grade) -> ImageBuffer<R
                 row[dst + 3] = a;
             }
         });
+
+    if g.effect != 0 {
+        if let Some(px) = gpu::run(&out, w, h, g.effect as u32) {
+            out = px;
+        }
+    }
 
     ImageBuffer::from_raw(w, h, out).unwrap()
 }
@@ -757,6 +738,8 @@ struct EditorApp {
     hist: ([u32; 64], [u32; 64], [u32; 64]),
 
     export_open: bool,
+    export_blur: Option<TextureHandle>, // soft copy of the photo, shown through the export menu
+    photo_rect: Rect,
     export_opts: ExportOpts,
     export_est: Option<(ExportOpts, usize)>,
     hist_shown: [[f32; 64]; 3], // eases toward `hist`
@@ -819,6 +802,8 @@ impl EditorApp {
             edit_tex: None,
             hist: ([0; 64], [0; 64], [0; 64]),
             export_open: false,
+            export_blur: None,
+            photo_rect: Rect::NOTHING,
             export_opts: ExportOpts::default(),
             export_est: None,
             hist_shown: [[0.0; 64]; 3],
@@ -935,9 +920,16 @@ impl EditorApp {
         let Some(ref full) = self.full_res else { return };
         let (cw, ch) = cropped_size(full.width(), full.height(), self.crop);
         let mut o = self.export_opts;
+        let blur = self.export_blur.get_or_insert_with(|| {
+            let k = 160.0 / full.width().max(full.height()) as f32;
+            let small = imageops::thumbnail(full, ((full.width() as f32 * k) as u32).max(1), ((full.height() as f32 * k) as u32).max(1));
+            let soft_img = imageops::blur(&apply_grade(&small, &self.grade), 4.0);
+            let size = [soft_img.width() as usize, soft_img.height() as usize];
+            ctx.load_texture("export_blur", ColorImage::from_rgba_unmultiplied(size, soft_img.as_raw()), TextureOptions::LINEAR)
+        });
+        let (blur_id, photo) = (blur.id(), self.photo_rect);
         let (mut close, mut go) = (false, false);
         let frame = egui::Frame::NONE
-            .fill(rgba(34, 38, 42, 215))
             .corner_radius(12.0);
         let modal = egui::Modal::new(egui::Id::new("export_modal"))
             .frame(frame)
@@ -945,6 +937,23 @@ impl EditorApp {
             .show(ctx, |ui| {
                 let (r, _) = ui.allocate_exact_size(vec2(420.0, 312.0), Sense::hover());
                 let at = |x: f32, y: f32| r.min + vec2(x, y);
+                // frosted backing: the blurred photo where it sits behind the menu, then the glass tint
+                let under = r.intersect(photo);
+                if under.is_positive() {
+                    let uv = |q: Pos2| pos2((q.x - photo.left()) / photo.width(), (q.y - photo.top()) / photo.height());
+                    let round = |x: f32, y: f32| if (x == r.left() || x == r.right()) && (y == r.top() || y == r.bottom()) { 12 } else { 0 };
+                    let corners = egui::CornerRadius {
+                        nw: round(under.left(), under.top()),
+                        ne: round(under.right(), under.top()),
+                        sw: round(under.left(), under.bottom()),
+                        se: round(under.right(), under.bottom()),
+                    };
+                    egui::Image::new((blur_id, under.size()))
+                        .uv(Rect::from_min_max(uv(under.min), uv(under.max)))
+                        .corner_radius(corners)
+                        .paint_at(ui, under);
+                }
+                ui.painter().rect_filled(r, 12.0, rgba(34, 38, 42, 165));
                 let label = |ui: &egui::Ui, y: f32, t: &str| {
                     ui.painter().text(at(22.0, y), Align2::LEFT_CENTER, t, sans(11.0), white(170));
                 };
@@ -988,7 +997,7 @@ impl EditorApp {
                     ui.painter().circle(pos2(kx, cy), 5.0, rgba(84, 88, 94, 255), Stroke::new(1.2_f32, rgba(212, 208, 206, 255)));
                     ui.painter().text(at(398.0, 168.0), Align2::RIGHT_CENTER, format!("{}%", o.quality), sans(12.0), white(225));
                 } else {
-                    ui.painter().text(at(136.0, 168.0), Align2::LEFT_CENTER, "Lossless (always 100%)", sans(12.0), white(125));
+                    ui.painter().text(at(136.0, 168.0), Align2::LEFT_CENTER, "Lossless", sans(12.0), white(125));
                 }
 
                 ui.painter().line_segment([at(22.0, 196.0), at(398.0, 196.0)], Stroke::new(1.0_f32, white(26)));
@@ -1061,8 +1070,9 @@ impl EditorApp {
             if path.extension().is_none() {
                 path.set_extension(ext);
             }
-            let result = encode(full, &self.grade, self.crop, o)
-                .map_err(|e| e.to_string())
+            let gpu_ok = self.grade.effect == 0 || gpu::run(&[0; 4], 1, 1, 0).is_some();
+            let result = if gpu_ok { encode(full, &self.grade, self.crop, o).map_err(|e| e.to_string()) } else { Err("no usable GPU for this effect".into()) };
+            let result = result
                 .and_then(|bytes| std::fs::write(&path, bytes).map_err(|e| e.to_string()));
             self.status = match result {
                 Ok(()) => format!("Exported {}", path.display()),
@@ -1415,6 +1425,7 @@ impl eframe::App for EditorApp {
                 // the photo or its edits may have changed, so estimate again
                 self.export_open = self.full_res.is_some();
                 self.export_est = None;
+                self.export_blur = None;
             }
 
             // ---- 5. Inspector content ---------------------------------------------------
@@ -1737,6 +1748,7 @@ impl eframe::App for EditorApp {
                 let disp = sz * fit * self.zoom.clamp(0.25, 3.0);
                 let img_r = Rect::from_center_size(stage_rect.center(), disp);
                 self.view_pct = disp.x / full_w.max(1.0) * 100.0;
+                self.photo_rect = img_r;
 
                 let stage_hover = ui.interact(stage_rect, egui::Id::new("stage_hover"), Sense::hover());
                 if stage_hover.hovered() {
@@ -1917,8 +1929,8 @@ impl eframe::App for EditorApp {
             }
 
             // ---- auto-hiding effects panel on the left
-            let fx_h = EFFECTS.len() as f32 * 42.0 + 34.0;
-            let fx_final = Rect::from_min_size(pos2(area.left() + 14.0, area.top() + (h - fx_h) * 0.5), vec2(86.0, fx_h));
+            let fx_h = EFFECTS.len() as f32 * 48.0 + 40.0;
+            let fx_final = Rect::from_min_size(pos2(area.left() + 14.0, area.top() + (h - fx_h) * 0.5), vec2(116.0, fx_h));
             let was_open: bool = ctx.data(|d| d.get_temp(egui::Id::new("fx_was"))).unwrap_or(false);
             let zone = Rect::from_min_max(
                 pos2(area.left(), fx_final.top()),
@@ -1933,11 +1945,11 @@ impl eframe::App for EditorApp {
                 paint.rect_filled(pill, 2.0, white(110).gamma_multiply(1.0 - t));
             }
             if t > 0.01 {
-                let fr = fx_final.translate(vec2((t - 1.0) * 110.0, 0.0));
+                let fr = fx_final.translate(vec2((t - 1.0) * 140.0, 0.0));
                 paint.rect_filled(fr, 14.0, glass_bar.gamma_multiply(t));
-                paint.text(pos2(fr.center().x, fr.top() + 17.0), Align2::CENTER_CENTER, "EFFECTS", semibold(10.5), white(215).gamma_multiply(t));
+                paint.text(pos2(fr.center().x, fr.top() + 20.0), Align2::CENTER_CENTER, if gpu::failed() { "NO GPU" } else { "EFFECTS" }, semibold(11.5), white(215).gamma_multiply(t));
                 for (i, name) in EFFECTS.iter().enumerate() {
-                    let tile = Rect::from_min_size(pos2(fr.left() + 9.0, fr.top() + 30.0 + i as f32 * 42.0), vec2(68.0, 36.0));
+                    let tile = Rect::from_min_size(pos2(fr.left() + 9.0, fr.top() + 36.0 + i as f32 * 48.0), vec2(98.0, 42.0));
                     let mut hovered = false;
                     if t > 0.7 {
                         let resp = ui.interact(tile, egui::Id::new(("fx", i)), Sense::click());
@@ -1950,7 +1962,7 @@ impl eframe::App for EditorApp {
                     }
                     let on = self.grade.effect == i as u8;
                     paint.rect_filled(tile, 7.0, tint(if on { 40 } else if hovered { 22 } else { 8 }).gamma_multiply(t));
-                    paint.text(tile.center(), Align2::CENTER_CENTER, *name, semibold(11.0), white(if on { 255 } else { 175 }).gamma_multiply(t));
+                    paint.text(tile.center(), Align2::CENTER_CENTER, *name, semibold(12.5), white(if on { 255 } else { 175 }).gamma_multiply(t));
                 }
             }
 
