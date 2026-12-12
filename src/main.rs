@@ -26,6 +26,8 @@ fn soft(r: u8, g: u8, b: u8, a: u8) -> Color32 {
     let m = |c: u8| (c as u16 * a as u16 / 255) as u8;
     Color32::from_rgba_premultiplied(m(r), m(g), m(b), a)
 }
+/// Faint white for surfaces. `white()` brightens far more than its alpha suggests, so keep it for text and lines.
+fn tint(a: u8) -> Color32 { soft(255, 255, 255, a) }
 fn sans(size: f32) -> FontId { FontId::new(size, FontFamily::Proportional) }
 fn semibold(size: f32) -> FontId {
     if HAS_SEMI.load(Ordering::Relaxed) {
@@ -714,7 +716,7 @@ fn encode(src: &ImageBuffer<Rgba<u8>, Vec<u8>>, g: &Grade, crop: CropRect, o: Ex
 
 fn segmented(ui: &mut egui::Ui, id: &str, r: Rect, labels: &[&str], sel: usize) -> Option<usize> {
     let mut picked = None;
-    ui.painter().rect_filled(r, 8.0, white(16));
+    ui.painter().rect_filled(r, 7.0, tint(16));
     let w = r.width() / labels.len() as f32;
     for (i, label) in labels.iter().enumerate() {
         let cell = Rect::from_min_size(pos2(r.left() + w * i as f32, r.top()), vec2(w, r.height()));
@@ -722,7 +724,7 @@ fn segmented(ui: &mut egui::Ui, id: &str, r: Rect, labels: &[&str], sel: usize) 
         if resp.hovered() { ui.ctx().set_cursor_icon(CursorIcon::PointingHand); }
         if resp.clicked() { picked = Some(i); }
         let on = i == sel;
-        if on { ui.painter().rect_filled(cell.shrink(2.0), 5.0, white(52)); }
+        if on { ui.painter().rect_filled(cell.shrink(2.0), 5.0, tint(38)); }
         let ink = white(if on { 255 } else if resp.hovered() { 225 } else { 150 });
         ui.painter().text(cell.center(), Align2::CENTER_CENTER, *label, semibold(11.0), ink);
     }
@@ -733,7 +735,7 @@ fn dialog_button(ui: &mut egui::Ui, label: &str, r: Rect, primary: bool) -> bool
     let resp = ui.interact(r, egui::Id::new(("export_dlg", label)), Sense::click());
     if resp.hovered() { ui.ctx().set_cursor_icon(CursorIcon::PointingHand); }
     let h = resp.hovered();
-    ui.painter().rect_filled(r, 8.0, if primary { white(if h { 72 } else { 46 }) } else { white(if h { 28 } else { 10 }) });
+    ui.painter().rect_filled(r, 8.0, tint(if primary { if h { 56 } else { 32 } } else if h { 24 } else { 8 }));
     ui.painter().text(r.center(), Align2::CENTER_CENTER, label, semibold(11.0), white(if primary { 250 } else { 190 }));
     resp.clicked()
 }
@@ -936,7 +938,6 @@ impl EditorApp {
         let (mut close, mut go) = (false, false);
         let frame = egui::Frame::NONE
             .fill(rgba(34, 38, 42, 215))
-            .stroke(Stroke::new(1.0_f32, white(34)))
             .corner_radius(12.0);
         let modal = egui::Modal::new(egui::Id::new("export_modal"))
             .frame(frame)
@@ -951,7 +952,7 @@ impl EditorApp {
                 ui.painter().text(at(50.0, 28.0), Align2::LEFT_CENTER, "EXPORT", semibold(10.5), white(215));
                 let x_r = Rect::from_center_size(at(394.0, 28.0), vec2(28.0, 28.0));
                 let x = ui.interact(x_r, egui::Id::new("export_x"), Sense::click());
-                if x.hovered() { ui.painter().rect_filled(x_r, 7.0, white(28)); }
+                if x.hovered() { ui.painter().rect_filled(x_r, 7.0, tint(24)); }
                 ui.painter().text(x_r.center(), Align2::CENTER_CENTER, "\u{00D7}", sans(19.0), white(220));
                 close |= x.clicked();
 
@@ -997,9 +998,9 @@ impl EditorApp {
                 let tg = Rect::from_min_size(at(358.0, 211.0), vec2(40.0, 22.0));
                 let resp = ui.interact(tg, egui::Id::new("alpha"), Sense::click());
                 if can && resp.clicked() { o.transparent = !o.transparent; }
-                ui.painter().rect_filled(tg, 11.0, if on { white(110) } else { white(if can { 40 } else { 16 }) });
+                ui.painter().rect_filled(tg, 11.0, tint(if on { 70 } else if can { 22 } else { 10 }));
                 let knob = if on { tg.right() - 11.0 } else { tg.left() + 11.0 };
-                ui.painter().circle_filled(pos2(knob, tg.center().y), 8.0, white(if can { 245 } else { 90 }));
+                ui.painter().circle_filled(pos2(knob, tg.center().y), 7.5, if on { rgba(212, 208, 206, 255) } else { rgba(128, 132, 138, 255) });
                 if !can {
                     ui.painter().text(at(348.0, 222.0), Align2::RIGHT_CENTER, "not in JPG", sans(11.0), white(110));
                 }
@@ -1278,7 +1279,6 @@ impl eframe::App for EditorApp {
             let shadow = egui::epaint::Shadow { offset: [0, 8], blur: 28, spread: 0, color: rgba(0, 0, 0, 36) };
             paint.add(shadow.as_shape(panel_rect, 12.0));
             paint.rect_filled(panel_rect, 12.0, glass_panel);
-            paint.rect_stroke(panel_rect, 12.0, Stroke::new(1.0_f32, white(34)), StrokeKind::Inside);
 
             // ---- 4. Top bar (three clusters with real breathing room) --------------------
             let bar_min_x = area.left() + 60.0;
@@ -1289,7 +1289,6 @@ impl eframe::App for EditorApp {
             );
             paint.add(shadow.as_shape(bar_rect, 12.0));
             paint.rect_filled(bar_rect, 12.0, glass_bar);
-            paint.rect_stroke(bar_rect, 12.0, Stroke::new(1.0_f32, white(34)), StrokeKind::Inside);
             let cy = bar_rect.center().y;
             let pad = 14.0;
 
@@ -1298,7 +1297,7 @@ impl eframe::App for EditorApp {
             let folder_hit = hit(ui, "open_btn", folder_r);
             let ft = hv(ctx, "folder", folder_hit.hovered());
             if folder_hit.hovered() { ctx.set_cursor_icon(CursorIcon::PointingHand); }
-            paint.rect_filled(folder_r, 8.0, white(lerp_a(0, 26, ft)));
+            paint.rect_filled(folder_r, 8.0, tint(lerp_a(0, 26, ft)));
             folder_icon(&paint, folder_r.center(), white(lerp_a(205, 250, ft)));
             if folder_hit.clicked() {
                 self.pick_and_load(ctx);
@@ -1343,14 +1342,7 @@ impl eframe::App for EditorApp {
             let crop_hit = hit(ui, "crop_btn", crop_r);
             let ct = hv(ctx, "crop", crop_hit.hovered());
             if crop_hit.hovered() { ctx.set_cursor_icon(CursorIcon::PointingHand); }
-            paint.rect_filled(
-                crop_r,
-                8.0,
-                if self.crop_mode { rgba(82, 168, 255, 80) } else { white(lerp_a(14, 30, ct)) },
-            );
-            if self.crop_mode {
-                paint.rect_stroke(crop_r, 8.0, Stroke::new(1.2_f32, ACCENT), StrokeKind::Inside);
-            }
+            paint.rect_filled(crop_r, 8.0, tint(if self.crop_mode { 34 } else { lerp_a(0, 18, ct) }));
             {
                 let c = crop_r.center();
                 let st = Stroke::new(1.5_f32, white(235));
@@ -1392,8 +1384,8 @@ impl eframe::App for EditorApp {
             let ut = hv(ctx, "undo", u_hit.hovered());
             let rt = hv(ctx, "redo", r_hit.hovered());
             if u_hit.hovered() || r_hit.hovered() { ctx.set_cursor_icon(CursorIcon::PointingHand); }
-            paint.rect_filled(undo_r, 8.0, white(lerp_a(0, 24, ut)));
-            paint.rect_filled(redo_r, 8.0, white(lerp_a(0, 24, rt)));
+            paint.rect_filled(undo_r, 8.0, tint(lerp_a(0, 24, ut)));
+            paint.rect_filled(redo_r, 8.0, tint(lerp_a(0, 24, rt)));
             curl_arrow(&paint, undo_r.center(), false, if self.history.is_empty() { white(80) } else { white(230) });
             curl_arrow(&paint, redo_r.center(), true, if self.redo_stack.is_empty() { white(80) } else { white(230) });
             if u_hit.clicked() { self.undo(); }
@@ -1403,7 +1395,7 @@ impl eframe::App for EditorApp {
             let sh_hit = hit(ui, "share_btn", share_r);
             let st_ = hv(ctx, "share", sh_hit.hovered());
             if sh_hit.hovered() { ctx.set_cursor_icon(CursorIcon::PointingHand); }
-            paint.rect_filled(share_r, 8.0, white(lerp_a(0, 24, st_)));
+            paint.rect_filled(share_r, 8.0, tint(lerp_a(0, 24, st_)));
             share_icon(&paint, pos2(share_r.left() + 17.0, cy), white(215));
             paint.text(pos2(share_r.left() + 31.0, cy), Align2::LEFT_CENTER, "Share", semibold(11.0), white(235));
             if sh_hit.clicked() {
@@ -1845,7 +1837,6 @@ impl eframe::App for EditorApp {
                 let interactive = t > 0.7;
 
                 paint.rect_filled(sr, 14.0, glass_bar.gamma_multiply(t));
-                paint.rect_stroke(sr, 14.0, Stroke::new(1.0_f32, white(34).gamma_multiply(t)), StrokeKind::Inside);
 
                 let inner = sr.shrink2(vec2(12.0, 0.0));
                 let max_scroll = (content_w - inner.width()).max(0.0);
@@ -1911,8 +1902,7 @@ impl eframe::App for EditorApp {
                     plus_clicked = ph.clicked();
                 }
                 let pr = plus_r.expand(pt * 1.5);
-                tp.rect_filled(pr, 7.0, white(lerp_a(20, 44, pt)).gamma_multiply(t));
-                tp.rect_stroke(pr, 7.0, Stroke::new(1.0_f32, white(lerp_a(50, 110, pt)).gamma_multiply(t)), StrokeKind::Inside);
+                tp.rect_filled(pr, 7.0, tint(lerp_a(14, 32, pt)).gamma_multiply(t));
                 let c = pr.center();
                 let pl = Stroke::new(1.8_f32, white(240).gamma_multiply(t));
                 tp.line_segment([c - vec2(7.0, 0.0), c + vec2(7.0, 0.0)], pl);
@@ -1945,7 +1935,6 @@ impl eframe::App for EditorApp {
             if t > 0.01 {
                 let fr = fx_final.translate(vec2((t - 1.0) * 110.0, 0.0));
                 paint.rect_filled(fr, 14.0, glass_bar.gamma_multiply(t));
-                paint.rect_stroke(fr, 14.0, Stroke::new(1.0_f32, white(34).gamma_multiply(t)), StrokeKind::Inside);
                 paint.text(pos2(fr.center().x, fr.top() + 17.0), Align2::CENTER_CENTER, "EFFECTS", semibold(10.5), white(215).gamma_multiply(t));
                 for (i, name) in EFFECTS.iter().enumerate() {
                     let tile = Rect::from_min_size(pos2(fr.left() + 9.0, fr.top() + 30.0 + i as f32 * 42.0), vec2(68.0, 36.0));
@@ -1960,7 +1949,7 @@ impl eframe::App for EditorApp {
                         }
                     }
                     let on = self.grade.effect == i as u8;
-                    paint.rect_filled(tile, 7.0, white(if on { 52 } else if hovered { 28 } else { 12 }).gamma_multiply(t));
+                    paint.rect_filled(tile, 7.0, tint(if on { 40 } else if hovered { 22 } else { 8 }).gamma_multiply(t));
                     paint.text(tile.center(), Align2::CENTER_CENTER, *name, semibold(11.0), white(if on { 255 } else { 175 }).gamma_multiply(t));
                 }
             }
