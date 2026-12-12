@@ -90,17 +90,6 @@ fn fill_under(p: &Painter, pts: &[Pos2], base_y: f32, col: Color32) {
     p.add(m);
 }
 
-fn grad_v(p: &Painter, r: Rect, top: Color32, bottom: Color32) {
-    let mut m = egui::Mesh::default();
-    m.colored_vertex(r.left_top(), top);
-    m.colored_vertex(r.right_top(), top);
-    m.colored_vertex(r.right_bottom(), bottom);
-    m.colored_vertex(r.left_bottom(), bottom);
-    m.add_triangle(0, 1, 2);
-    m.add_triangle(0, 2, 3);
-    p.add(m);
-}
-
 fn grad_bar(p: &Painter, r: Rect, c0: Color32, c1: Color32) {
     let mut m = egui::Mesh::default();
     m.colored_vertex(r.left_top(), c0);
@@ -142,23 +131,37 @@ fn icon_rgba(size: u32) -> image::RgbaImage {
     img.resize_exact(size, size, imageops::FilterType::Lanczos3).to_rgba8()
 }
 
+/// Polyline with round caps and joints.
+fn round_line(p: &Painter, pts: Vec<Pos2>, col: Color32) {
+    for end in [pts[0], pts[pts.len() - 1]] {
+        p.circle_filled(end, 0.8, col);
+    }
+    p.add(Shape::line(pts, Stroke::new(1.6_f32, col)));
+}
+
+/// U-turn arrow for undo; `flip` mirrors it for redo.
 fn curl_arrow(p: &Painter, c: Pos2, flip: bool, col: Color32) {
     let s = if flip { -1.0 } else { 1.0 };
-    let r = 5.0_f32;
-    let mut pts = Vec::with_capacity(16);
-    for i in 0..=14 {
-        let a = -2.5 + (i as f32 / 14.0) * 3.7;
-        pts.push(pos2(c.x + s * r * a.cos(), c.y + 1.0 + r * a.sin()));
+    let at = |x: f32, y: f32| pos2(c.x + s * x, c.y + y);
+    let mut path = vec![at(-6.0, -2.0)];
+    for i in 0..=12 {
+        let a = (-90.0 + 15.0 * i as f32).to_radians();
+        path.push(at(2.0 + 3.5 * a.cos(), 1.5 + 3.5 * a.sin()));
     }
-    let tip = pts[0];
-    p.add(Shape::line(pts, Stroke::new(1.5_f32, col)));
-    let a0 = -2.5_f32;
-    let dir = vec2(s * a0.sin(), -a0.cos());
-    for th in [0.65_f32, -0.65_f32] {
-        let (sn, cs) = th.sin_cos();
-        let d = vec2(dir.x * cs - dir.y * sn, dir.x * sn + dir.y * cs);
-        p.line_segment([tip, tip - d * 4.0], Stroke::new(1.5_f32, col));
-    }
+    path.push(at(-1.5, 5.0));
+    round_line(p, path, col);
+    round_line(p, vec![at(-2.5, -5.5), at(-6.0, -2.0), at(-2.5, 1.5)], col);
+}
+
+/// Open circle turning anticlockwise.
+fn reset_icon(p: &Painter, c: Pos2, col: Color32) {
+    let at = |deg: f32| {
+        let a = deg.to_radians();
+        c + vec2(a.cos(), a.sin()) * 5.5
+    };
+    round_line(p, (0..=28).map(|i| at(180.0 - i as f32 / 28.0 * 320.0)).collect(), col);
+    let tip = at(-140.0);
+    round_line(p, vec![tip + vec2(0.0, -3.6), tip, tip + vec2(3.6, 0.0)], col);
 }
 
 fn folder_icon(p: &Painter, c: Pos2, col: Color32) {
@@ -607,6 +610,87 @@ fn compute_histogram(buf: &ImageBuffer<Rgba<u8>, Vec<u8>>) -> ([u32; 64], [u32; 
     (r_bins, g_bins, b_bins)
 }
 
+// ---- Export -----------------------------------------------------------------
+#[derive(Clone, Copy, PartialEq)]
+enum Format { Png, Jpg, Webp }
+
+#[derive(Clone, Copy, PartialEq)]
+struct ExportOpts {
+    format: Format,
+    scale: u32, // percent of the cropped size
+    quality: u8, // JPG only: PNG and WebP are written lossless
+    transparent: bool,
+}
+
+impl Default for ExportOpts {
+    fn default() -> Self { Self { format: Format::Png, scale: 100, quality: 92, transparent: true } }
+}
+
+fn cropped_size(w: u32, h: u32, c: CropRect) -> (u32, u32) {
+    (((c.max_x - c.min_x) * w as f32).round().max(1.0) as u32, ((c.max_y - c.min_y) * h as f32).round().max(1.0) as u32)
+}
+
+fn scaled(v: u32, pct: u32) -> u32 { (v * pct / 100).max(1) }
+
+/// Grade, crop, resize, flatten and encode.
+fn encode(src: &ImageBuffer<Rgba<u8>, Vec<u8>>, g: &Grade, crop: CropRect, o: ExportOpts) -> image::ImageResult<Vec<u8>> {
+    let mut img = apply_grade(src, g);
+    let (w, h) = img.dimensions();
+    if crop != CropRect::default() {
+        let x = ((crop.min_x * w as f32).round() as u32).min(w - 1);
+        let y = ((crop.min_y * h as f32).round() as u32).min(h - 1);
+        let (cw, ch) = cropped_size(w, h, crop);
+        img = imageops::crop_imm(&img, x, y, cw.min(w - x), ch.min(h - y)).to_image();
+    }
+    if o.scale < 100 {
+        img = imageops::resize(&img, scaled(img.width(), o.scale), scaled(img.height(), o.scale), imageops::FilterType::Lanczos3);
+    }
+    if !o.transparent || o.format == Format::Jpg {
+        for px in img.pixels_mut() {
+            let a = px[3] as u32;
+            for i in 0..3 {
+                px[i] = ((px[i] as u32 * a + 255 * (255 - a)) / 255) as u8;
+            }
+            px[3] = 255;
+        }
+    }
+    let mut out = Vec::new();
+    let img = DynamicImage::ImageRgba8(img);
+    match o.format {
+        Format::Png => img.write_with_encoder(image::codecs::png::PngEncoder::new(&mut out))?,
+        Format::Jpg => DynamicImage::ImageRgb8(img.to_rgb8())
+            .write_with_encoder(image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, o.quality))?,
+        Format::Webp => img.write_with_encoder(image::codecs::webp::WebPEncoder::new_lossless(&mut out))?,
+    }
+    Ok(out)
+}
+
+fn segmented(ui: &mut egui::Ui, id: &str, r: Rect, labels: &[&str], sel: usize) -> Option<usize> {
+    let mut picked = None;
+    ui.painter().rect_filled(r, 8.0, white(16));
+    let w = r.width() / labels.len() as f32;
+    for (i, label) in labels.iter().enumerate() {
+        let cell = Rect::from_min_size(pos2(r.left() + w * i as f32, r.top()), vec2(w, r.height()));
+        let resp = ui.interact(cell, egui::Id::new((id, i)), Sense::click());
+        if resp.hovered() { ui.ctx().set_cursor_icon(CursorIcon::PointingHand); }
+        if resp.clicked() { picked = Some(i); }
+        let on = i == sel;
+        if on { ui.painter().rect_filled(cell.shrink(2.0), 6.0, white(215)); }
+        let ink = if on { Color32::from_gray(25) } else { white(if resp.hovered() { 245 } else { 190 }) };
+        ui.painter().text(cell.center(), Align2::CENTER_CENTER, *label, semibold(12.0), ink);
+    }
+    picked
+}
+
+fn dialog_button(ui: &mut egui::Ui, label: &str, r: Rect, primary: bool) -> bool {
+    let resp = ui.interact(r, egui::Id::new(("export_dlg", label)), Sense::click());
+    if resp.hovered() { ui.ctx().set_cursor_icon(CursorIcon::PointingHand); }
+    let h = resp.hovered();
+    ui.painter().rect_filled(r, 8.0, if primary { white(if h { 245 } else { 215 }) } else { white(if h { 40 } else { 22 }) });
+    ui.painter().text(r.center(), Align2::CENTER_CENTER, label, semibold(12.0), if primary { Color32::from_gray(25) } else { white(235) });
+    resp.clicked()
+}
+
 // ---- Background Worker & App State -----------------------------------------
 enum WorkerMsg {
     Load(DynamicImage),
@@ -623,6 +707,9 @@ struct EditorApp {
     edit_tex: Option<TextureHandle>,
     hist: ([u32; 64], [u32; 64], [u32; 64]),
 
+    export_open: bool,
+    export_opts: ExportOpts,
+    export_est: Option<(ExportOpts, usize)>,
     hist_shown: [[f32; 64]; 3], // eases toward `hist`
 
     grade: Grade,
@@ -682,6 +769,9 @@ impl EditorApp {
             orig_tex: None,
             edit_tex: None,
             hist: ([0; 64], [0; 64], [0; 64]),
+            export_open: false,
+            export_opts: ExportOpts::default(),
+            export_est: None,
             hist_shown: [[0.0; 64]; 3],
             grade: Grade::default(),
             last_sent: Grade::default(),
@@ -791,36 +881,145 @@ impl EditorApp {
         }
     }
 
+    fn export_dialog(&mut self, ctx: &egui::Context) {
+        if !self.export_open { return; }
+        let Some(ref full) = self.full_res else { return };
+        let (cw, ch) = cropped_size(full.width(), full.height(), self.crop);
+        let mut o = self.export_opts;
+        let (mut close, mut go) = (false, false);
+        let frame = egui::Frame::NONE
+            .fill(rgba(34, 38, 42, 245))
+            .stroke(Stroke::new(1.0_f32, white(55)))
+            .corner_radius(12.0);
+        let modal = egui::Modal::new(egui::Id::new("export_modal"))
+            .frame(frame)
+            .backdrop_color(rgba(0, 0, 0, 90))
+            .show(ctx, |ui| {
+                let (r, _) = ui.allocate_exact_size(vec2(420.0, 312.0), Sense::hover());
+                let at = |x: f32, y: f32| r.min + vec2(x, y);
+                let label = |ui: &egui::Ui, y: f32, t: &str| {
+                    ui.painter().text(at(22.0, y), Align2::LEFT_CENTER, t, sans(13.0), white(225));
+                };
+                share_icon(ui.painter(), at(30.0, 28.0), white(235));
+                ui.painter().text(at(50.0, 28.0), Align2::LEFT_CENTER, "Export Image", semibold(15.0), white(245));
+                let x_r = Rect::from_center_size(at(394.0, 28.0), vec2(28.0, 28.0));
+                let x = ui.interact(x_r, egui::Id::new("export_x"), Sense::click());
+                if x.hovered() { ui.painter().rect_filled(x_r, 7.0, white(28)); }
+                ui.painter().text(x_r.center(), Align2::CENTER_CENTER, "\u{00D7}", sans(19.0), white(220));
+                close |= x.clicked();
+
+                let field = |y: f32| Rect::from_min_max(at(128.0, y - 16.0), at(398.0, y + 16.0));
+
+                label(ui, 74.0, "Format");
+                let formats = [Format::Png, Format::Jpg, Format::Webp];
+                let sel = formats.iter().position(|f| *f == o.format).unwrap_or(0);
+                if let Some(i) = segmented(ui, "fmt", field(74.0), &["PNG", "JPG", "WebP"], sel) {
+                    o.format = formats[i];
+                }
+
+                label(ui, 116.0, "Size");
+                let scales = [100, 75, 50, 25];
+                let sel = scales.iter().position(|v| *v == o.scale).unwrap_or(0);
+                if let Some(i) = segmented(ui, "size", field(116.0), &["Original", "75%", "50%", "25%"], sel) {
+                    o.scale = scales[i];
+                }
+                ui.painter().text(at(398.0, 143.0), Align2::RIGHT_CENTER, format!("{} \u{00D7} {} px", scaled(cw, o.scale), scaled(ch, o.scale)), sans(11.0), white(125));
+
+                label(ui, 168.0, "Quality");
+                if o.format == Format::Jpg {
+                    let (l, rr) = (r.left() + 136.0, r.left() + 342.0);
+                    let cy = r.top() + 168.0;
+                    let resp = ui.interact(Rect::from_min_max(pos2(l - 8.0, cy - 12.0), pos2(rr + 8.0, cy + 12.0)), egui::Id::new("quality"), Sense::click_and_drag());
+                    if resp.hovered() { ui.ctx().set_cursor_icon(CursorIcon::PointingHand); }
+                    if let Some(pp) = resp.interact_pointer_pos() {
+                        o.quality = (1.0 + ((pp.x - l) / (rr - l)).clamp(0.0, 1.0) * 99.0).round() as u8;
+                    }
+                    let kx = l + (o.quality - 1) as f32 / 99.0 * (rr - l);
+                    ui.painter().line_segment([pos2(l, cy), pos2(rr, cy)], Stroke::new(2.0_f32, white(55)));
+                    ui.painter().line_segment([pos2(l, cy), pos2(kx, cy)], Stroke::new(2.0_f32, white(210)));
+                    ui.painter().circle_filled(pos2(kx, cy), 7.0, Color32::WHITE);
+                    ui.painter().text(at(398.0, 168.0), Align2::RIGHT_CENTER, format!("{}%", o.quality), sans(12.0), white(225));
+                } else {
+                    ui.painter().text(at(136.0, 168.0), Align2::LEFT_CENTER, "Lossless (always 100%)", sans(12.0), white(125));
+                }
+
+                ui.painter().line_segment([at(22.0, 196.0), at(398.0, 196.0)], Stroke::new(1.0_f32, white(26)));
+                label(ui, 222.0, "Transparent background");
+                let can = o.format != Format::Jpg;
+                let on = can && o.transparent;
+                let tg = Rect::from_min_size(at(358.0, 211.0), vec2(40.0, 22.0));
+                let resp = ui.interact(tg, egui::Id::new("alpha"), Sense::click());
+                if can && resp.clicked() { o.transparent = !o.transparent; }
+                ui.painter().rect_filled(tg, 11.0, if on { ACCENT } else { white(if can { 40 } else { 16 }) });
+                let knob = if on { tg.right() - 11.0 } else { tg.left() + 11.0 };
+                ui.painter().circle_filled(pos2(knob, tg.center().y), 8.0, white(if can { 245 } else { 90 }));
+                if !can {
+                    ui.painter().text(at(348.0, 222.0), Align2::RIGHT_CENTER, "not in JPG", sans(11.0), white(110));
+                }
+
+                ui.painter().line_segment([at(22.0, 250.0), at(398.0, 250.0)], Stroke::new(1.0_f32, white(26)));
+                let est = match self.export_est {
+                    Some((_, bytes)) if bytes >= 1_000_000 => format!("Est. size: {:.1} MB", bytes as f32 / 1e6),
+                    Some((_, bytes)) => format!("Est. size: {} KB", (bytes / 1000).max(1)),
+                    None => String::new(),
+                };
+                ui.painter().text(at(22.0, 281.0), Align2::LEFT_CENTER, est, sans(11.0), white(140));
+                close |= dialog_button(ui, "Cancel", Rect::from_min_size(at(202.0, 265.0), vec2(92.0, 32.0)), false);
+                go |= dialog_button(ui, "Export", Rect::from_min_size(at(306.0, 265.0), vec2(92.0, 32.0)), true);
+            });
+        self.export_opts = o;
+
+        // estimate from a preview-sized encode, and not while a slider is being dragged
+        if self.export_est.map(|(k, _)| k) != Some(o) && !ctx.input(|i| i.pointer.primary_down()) {
+            if let Some(ref full) = self.full_res {
+                let k = (1400.0 / full.width().max(full.height()) as f32).min(1.0);
+                let small = imageops::thumbnail(full, ((full.width() as f32 * k) as u32).max(1), ((full.height() as f32 * k) as u32).max(1));
+                if let Ok(bytes) = encode(&small, &self.grade, self.crop, o) {
+                    let ratio = (full.width() as f64 * full.height() as f64) / (small.width() as f64 * small.height() as f64);
+                    self.export_est = Some((o, (bytes.len() as f64 * ratio) as usize));
+                    ctx.request_repaint();
+                }
+            }
+        }
+
+        if go {
+            self.export_open = false;
+            self.export_image();
+        } else if close || modal.should_close() {
+            self.export_open = false;
+        }
+    }
+
     fn export_image(&mut self) {
         let Some(ref full) = self.full_res else { return };
-        let default_name = self
+        let o = self.export_opts;
+        let (kind, ext) = match o.format {
+            Format::Png => ("PNG", "png"),
+            Format::Jpg => ("JPEG", "jpg"),
+            Format::Webp => ("WebP", "webp"),
+        };
+        let stem = self
             .active_idx
             .and_then(|i| self.filmstrip.get(i))
-            .map(|f| format!("edited_{}", f.name))
-            .unwrap_or_else(|| "export.png".into());
+            .and_then(|f| f.path.file_stem())
+            .map(|s| format!("edited_{}", s.to_string_lossy()))
+            .unwrap_or_else(|| "export".into());
 
         if let Some(mut path) = rfd::FileDialog::new()
-            .add_filter("PNG", &["png"])
-            .add_filter("JPEG", &["jpg", "jpeg"])
-            .set_file_name(&default_name)
+            .add_filter(kind, &[ext])
+            .set_file_name(format!("{stem}.{ext}"))
             .save_file()
         {
             if path.extension().is_none() {
-                path.set_extension("png");
+                path.set_extension(ext);
             }
-            let mut graded = apply_grade(full, &self.grade);
-            let (fw, fh) = graded.dimensions();
-            if self.crop != CropRect::default() {
-                let x = (self.crop.min_x * fw as f32).round() as u32;
-                let y = (self.crop.min_y * fh as f32).round() as u32;
-                let cw = ((self.crop.max_x - self.crop.min_x) * fw as f32).max(1.0).round() as u32;
-                let ch = ((self.crop.max_y - self.crop.min_y) * fh as f32).max(1.0).round() as u32;
-                graded = imageops::crop_imm(&graded, x.min(fw - 1), y.min(fh - 1), cw.min(fw - x), ch.min(fh - y)).to_image();
-            }
-            match graded.save(&path) {
-                Ok(()) => self.status = format!("Exported {}", path.display()),
-                Err(e) => self.status = format!("Export error: {e}"),
-            }
+            let result = encode(full, &self.grade, self.crop, o)
+                .map_err(|e| e.to_string())
+                .and_then(|bytes| std::fs::write(&path, bytes).map_err(|e| e.to_string()));
+            self.status = match result {
+                Ok(()) => format!("Exported {}", path.display()),
+                Err(e) => format!("Export error: {e}"),
+            };
         }
     }
 }
@@ -953,14 +1152,13 @@ impl eframe::App for EditorApp {
             let hit = |ui: &mut egui::Ui, id: &str, rect: Rect| ui.interact(rect, egui::Id::new(id), Sense::click());
 
             // glass tint used by every floating surface (lets the real acrylic show through)
-            let glass_panel = rgba(34, 38, 42, 225);
-            let glass_bar = rgba(34, 38, 42, 235);
+            let glass_panel = rgba(34, 38, 42, 170);
+            let glass_bar = rgba(34, 38, 42, 180);
 
             // ---- 1. Acrylic window shell -------------------------------------------
             let rad = 8.0;
-            paint.rect_filled(area, rad, rgba(26, 30, 34, if self.glass { 30 } else { 232 }));
-            // soft sheen fading down from the top edge
-            grad_v(&paint, Rect::from_min_max(area.min + vec2(1.0, rad), pos2(area.right() - 1.0, area.top() + 300.0)), white(22), white(3));
+            // one even tone over the OS acrylic
+            paint.rect_filled(area, rad, if self.glass { rgba(146, 152, 162, 90) } else { rgba(108, 112, 120, 255) });
             paint.rect_stroke(area, rad, Stroke::new(1.0_f32, white(55)), StrokeKind::Inside);
             paint.line_segment([area.min + vec2(rad, 1.5), pos2(area.right() - rad, area.top() + 1.5)], Stroke::new(1.0_f32, white(36)));
 
@@ -1033,9 +1231,10 @@ impl eframe::App for EditorApp {
             let stage_w = (stage_right - stage_left).max(260.0);
 
             // ---- 3. Inspector glass -------------------------------------------------------
-            let shadow = egui::epaint::Shadow { offset: [0, 8], blur: 28, spread: 0, color: rgba(0, 0, 0, 70) };
+            let shadow = egui::epaint::Shadow { offset: [0, 8], blur: 28, spread: 0, color: rgba(0, 0, 0, 36) };
             paint.add(shadow.as_shape(panel_rect, 12.0));
             paint.rect_filled(panel_rect, 12.0, glass_panel);
+            paint.rect_stroke(panel_rect, 12.0, Stroke::new(1.0_f32, white(34)), StrokeKind::Inside);
 
             // ---- 4. Top bar (three clusters with real breathing room) --------------------
             let bar_min_x = area.left() + 60.0;
@@ -1046,6 +1245,7 @@ impl eframe::App for EditorApp {
             );
             paint.add(shadow.as_shape(bar_rect, 12.0));
             paint.rect_filled(bar_rect, 12.0, glass_bar);
+            paint.rect_stroke(bar_rect, 12.0, Stroke::new(1.0_f32, white(34)), StrokeKind::Inside);
             let cy = bar_rect.center().y;
             let pad = 14.0;
 
@@ -1176,7 +1376,9 @@ impl eframe::App for EditorApp {
             paint.rect_filled(exp_r, 8.0, soft(255, 255, 255, lerp_a(28, 56, et)));
             paint.text(exp_r.center(), Align2::CENTER_CENTER, "Export", semibold(11.0), white(250));
             if e_hit.clicked() {
-                self.export_image();
+                // the photo or its edits may have changed, so estimate again
+                self.export_open = self.full_res.is_some();
+                self.export_est = None;
             }
 
             // ---- 5. Inspector content ---------------------------------------------------
@@ -1331,7 +1533,7 @@ impl eframe::App for EditorApp {
                         let reset_r = Rect::from_min_max(pos2(top.right() - 52.0, top.top()), top.max);
                         let reset = ui.interact(reset_r, egui::Id::new("wheel_reset"), Sense::click());
                         let col = white(if reset.hovered() { 240 } else { 140 });
-                        curl_arrow(ui.painter(), pos2(reset_r.left() + 8.0, reset_r.center().y), false, col);
+                        reset_icon(ui.painter(), pos2(reset_r.left() + 8.0, reset_r.center().y), col);
                         ui.painter().text(pos2(top.right(), reset_r.center().y), Align2::RIGHT_CENTER, "Reset", sans(11.0), col);
                         if reset.clicked() && self.grade.wheels != [[0.0; 2]; 3] {
                             self.history.push((self.grade, self.crop));
@@ -1599,6 +1801,7 @@ impl eframe::App for EditorApp {
                 let interactive = t > 0.7;
 
                 paint.rect_filled(sr, 14.0, glass_bar.gamma_multiply(t));
+                paint.rect_stroke(sr, 14.0, Stroke::new(1.0_f32, white(34).gamma_multiply(t)), StrokeKind::Inside);
 
                 let inner = sr.shrink2(vec2(12.0, 0.0));
                 let max_scroll = (content_w - inner.width()).max(0.0);
@@ -1679,6 +1882,8 @@ impl eframe::App for EditorApp {
                 }
             }
 
+            self.export_dialog(ctx);
+
             // ---- 8. Sync per-photo state + push grade to the worker ---------------------------
             if let Some(idx) = self.active_idx {
                 if let Some(item) = self.filmstrip.get_mut(idx) {
@@ -1708,8 +1913,6 @@ fn acrylic(hwnd: *mut core::ffi::c_void) -> bool {
     type SetWca = unsafe extern "system" fn(*mut core::ffi::c_void, *mut Data) -> i32;
 
     unsafe {
-        let dark: u32 = 1; // attribute 20 = dark mode
-        let _ = DwmSetWindowAttribute(hwnd, 20, (&dark as *const u32).cast(), 4);
         let corner_pref: u32 = 2;
         let _ = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE as u32, (&corner_pref as *const u32).cast(), 4);
 
