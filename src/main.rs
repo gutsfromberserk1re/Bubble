@@ -15,7 +15,7 @@ use std::thread;
 
 // ---- Constants & helpers ----------------------------------------------------
 const APP_NAME: &str = "Candela";
-const FROST: (u8, u8, u8, u8) = (0x3A, 0x40, 0x46, 0xA0);
+const FROST: (u8, u8, u8, u8) = (0x3A, 0x40, 0x46, 0x80);
 const ACCENT: Color32 = Color32::from_rgb(82, 168, 255);
 
 static HAS_SEMI: AtomicBool = AtomicBool::new(false);
@@ -194,22 +194,38 @@ fn share_icon(p: &Painter, c: Pos2, col: Color32) {
     ));
 }
 
-/// Hue 0 sits at the top and runs clockwise.
-fn color_wheel(p: &Painter, c: Pos2, r: f32, hue: f32, amt: f32) {
-    const N: u32 = 72;
-    let mut m = egui::Mesh::default();
-    m.colored_vertex(c, rgba(38, 38, 40, 255));
-    for i in 0..=N {
-        let h = i as f32 / N as f32 * 360.0;
-        let (sn, cs) = h.to_radians().sin_cos();
-        let (cr, cg, cb) = hsv_to_rgb(h, 0.75, 0.6);
-        m.colored_vertex(c + vec2(sn, -cs) * r, rgba((cr * 255.0) as u8, (cg * 255.0) as u8, (cb * 255.0) as u8, 255));
-        if i > 0 {
-            m.add_triangle(0, i, i + 1);
+fn smooth_tex() -> TextureOptions {
+    TextureOptions { mipmap_mode: Some(egui::TextureFilter::Linear), ..TextureOptions::LINEAR }
+}
+
+/// The wheel with a one-pixel soft rim, so its edge never steps.
+fn wheel_image(n: usize) -> ColorImage {
+    let half = n as f32 / 2.0;
+    let mut px = Vec::with_capacity(n * n * 4);
+    for y in 0..n {
+        for x in 0..n {
+            let (dx, dy) = (x as f32 + 0.5 - half, y as f32 + 0.5 - half);
+            let d = (dx * dx + dy * dy).sqrt();
+            let t = (d / half).min(1.0);
+            let (r, g, b) = hsv_to_rgb(dx.atan2(-dy).to_degrees().rem_euclid(360.0), 0.75, 0.6);
+            let ch = |v: f32| ((0.15 + (v - 0.15) * t) * 255.0) as u8;
+            let a = ((half - d) / 2.0).clamp(0.0, 1.0);
+            px.extend_from_slice(&[ch(r), ch(g), ch(b), (a * 255.0) as u8]);
         }
     }
-    p.add(m);
-    p.circle_stroke(c, r, Stroke::new(1.0_f32, white(36)));
+    ColorImage::from_rgba_unmultiplied([n, n], &px)
+}
+
+/// Hue 0 sits at the top and runs clockwise.
+fn color_wheel(p: &Painter, c: Pos2, r: f32, hue: f32, amt: f32) {
+    let id = egui::Id::new("wheel_tex");
+    let tex: TextureHandle = p.ctx().data(|d| d.get_temp(id)).unwrap_or_else(|| {
+        let t = p.ctx().load_texture("wheel", wheel_image(256), smooth_tex());
+        p.ctx().data_mut(|d| d.insert_temp(id, t.clone()));
+        t
+    });
+    let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+    p.image(tex.id(), Rect::from_center_size(c, vec2(r * 2.0, r * 2.0)), uv, Color32::WHITE);
     let (sn, cs) = hue.to_radians().sin_cos();
     let dot = c + vec2(sn, -cs) * (r * amt / 100.0);
     let (dr, dg, db) = hsv_to_rgb(hue, amt / 100.0, 1.0);
@@ -396,6 +412,7 @@ struct Grade {
     clarity: f32,
     dehaze: f32,
     vignette: f32,
+    effect: u8, // index into EFFECTS
     wheels: [[f32; 2]; 3], // shadows, midtones, highlights: hue degrees, strength 0..100
 }
 
@@ -418,6 +435,7 @@ impl Default for Grade {
             clarity: 0.0,
             dehaze: 0.0,
             vignette: 0.0,
+            effect: 0,
             wheels: [[0.0; 2]; 3],
         }
     }
@@ -445,6 +463,8 @@ struct FilmItem {
     grade: Grade,
     crop: CropRect,
 }
+
+const EFFECTS: [&str; 7] = ["None", "Mono", "Sepia", "Invert", "Poster", "Grain", "Pixel"];
 
 // ---- Image Grading -------------------------------------------------------------
 fn apply_grade(src: &ImageBuffer<Rgba<u8>, Vec<u8>>, g: &Grade) -> ImageBuffer<Rgba<u8>, Vec<u8>> {
@@ -489,7 +509,14 @@ fn apply_grade(src: &ImageBuffer<Rgba<u8>, Vec<u8>>, g: &Grade) -> ImageBuffer<R
 
             for x in 0..w as usize {
                 let u = x as f32 / w.max(1) as f32;
-                let idx = row_offset + x * 4;
+                let mut idx = row_offset + x * 4;
+                let long = w.max(h) as usize;
+                if g.effect == 6 {
+                    let block = (long / 96).max(2);
+                    let sx = (x / block * block + block / 2).min(w as usize - 1);
+                    let sy = (y / block * block + block / 2).min(h as usize - 1);
+                    idx = (sy * w as usize + sx) * 4;
+                }
 
                 let mut r = src_raw[idx] as f32 / 255.0;
                 let mut gr = src_raw[idx + 1] as f32 / 255.0;
@@ -587,6 +614,26 @@ fn apply_grade(src: &ImageBuffer<Rgba<u8>, Vec<u8>>, g: &Grade) -> ImageBuffer<R
                     b *= factor;
                 }
 
+                let l = 0.2126 * r + 0.7152 * gr + 0.0722 * b;
+                match g.effect {
+                    1 => (r, gr, b) = (l, l, l),
+                    2 => (r, gr, b) = (l * 1.08 + 0.05, l * 0.95 + 0.02, l * 0.74),
+                    3 => (r, gr, b) = (1.0 - r, 1.0 - gr, 1.0 - b),
+                    4 => {
+                        let step = |v: f32| (v.clamp(0.0, 1.0) * 4.0).round() / 4.0;
+                        (r, gr, b) = (step(r), step(gr), step(b));
+                    }
+                    5 => {
+                        // sized from the image, so the preview matches the export
+                        let cell = (long / 900).max(1);
+                        let mut n = ((x / cell) as u32).wrapping_mul(374_761_393) ^ ((y / cell) as u32).wrapping_mul(668_265_263);
+                        n = (n ^ (n >> 13)).wrapping_mul(1_274_126_177);
+                        let d = ((n >> 24) as f32 / 255.0 - 0.5) * 0.18;
+                        (r, gr, b) = (r + d, gr + d, b + d);
+                    }
+                    _ => {}
+                }
+
                 let dst = x * 4;
                 row[dst] = (r.clamp(0.0, 1.0) * 255.0) as u8;
                 row[dst + 1] = (gr.clamp(0.0, 1.0) * 255.0) as u8;
@@ -675,9 +722,9 @@ fn segmented(ui: &mut egui::Ui, id: &str, r: Rect, labels: &[&str], sel: usize) 
         if resp.hovered() { ui.ctx().set_cursor_icon(CursorIcon::PointingHand); }
         if resp.clicked() { picked = Some(i); }
         let on = i == sel;
-        if on { ui.painter().rect_filled(cell.shrink(2.0), 6.0, white(215)); }
-        let ink = if on { Color32::from_gray(25) } else { white(if resp.hovered() { 245 } else { 190 }) };
-        ui.painter().text(cell.center(), Align2::CENTER_CENTER, *label, semibold(12.0), ink);
+        if on { ui.painter().rect_filled(cell.shrink(2.0), 5.0, white(52)); }
+        let ink = white(if on { 255 } else if resp.hovered() { 225 } else { 150 });
+        ui.painter().text(cell.center(), Align2::CENTER_CENTER, *label, semibold(11.0), ink);
     }
     picked
 }
@@ -686,8 +733,8 @@ fn dialog_button(ui: &mut egui::Ui, label: &str, r: Rect, primary: bool) -> bool
     let resp = ui.interact(r, egui::Id::new(("export_dlg", label)), Sense::click());
     if resp.hovered() { ui.ctx().set_cursor_icon(CursorIcon::PointingHand); }
     let h = resp.hovered();
-    ui.painter().rect_filled(r, 8.0, if primary { white(if h { 245 } else { 215 }) } else { white(if h { 40 } else { 22 }) });
-    ui.painter().text(r.center(), Align2::CENTER_CENTER, label, semibold(12.0), if primary { Color32::from_gray(25) } else { white(235) });
+    ui.painter().rect_filled(r, 8.0, if primary { white(if h { 72 } else { 46 }) } else { white(if h { 28 } else { 10 }) });
+    ui.painter().text(r.center(), Align2::CENTER_CENTER, label, semibold(11.0), white(if primary { 250 } else { 190 }));
     resp.clicked()
 }
 
@@ -888,20 +935,20 @@ impl EditorApp {
         let mut o = self.export_opts;
         let (mut close, mut go) = (false, false);
         let frame = egui::Frame::NONE
-            .fill(rgba(34, 38, 42, 245))
-            .stroke(Stroke::new(1.0_f32, white(55)))
+            .fill(rgba(34, 38, 42, 215))
+            .stroke(Stroke::new(1.0_f32, white(34)))
             .corner_radius(12.0);
         let modal = egui::Modal::new(egui::Id::new("export_modal"))
             .frame(frame)
-            .backdrop_color(rgba(0, 0, 0, 90))
+            .backdrop_color(rgba(0, 0, 0, 40))
             .show(ctx, |ui| {
                 let (r, _) = ui.allocate_exact_size(vec2(420.0, 312.0), Sense::hover());
                 let at = |x: f32, y: f32| r.min + vec2(x, y);
                 let label = |ui: &egui::Ui, y: f32, t: &str| {
-                    ui.painter().text(at(22.0, y), Align2::LEFT_CENTER, t, sans(13.0), white(225));
+                    ui.painter().text(at(22.0, y), Align2::LEFT_CENTER, t, sans(11.0), white(170));
                 };
                 share_icon(ui.painter(), at(30.0, 28.0), white(235));
-                ui.painter().text(at(50.0, 28.0), Align2::LEFT_CENTER, "Export Image", semibold(15.0), white(245));
+                ui.painter().text(at(50.0, 28.0), Align2::LEFT_CENTER, "EXPORT", semibold(10.5), white(215));
                 let x_r = Rect::from_center_size(at(394.0, 28.0), vec2(28.0, 28.0));
                 let x = ui.interact(x_r, egui::Id::new("export_x"), Sense::click());
                 if x.hovered() { ui.painter().rect_filled(x_r, 7.0, white(28)); }
@@ -937,7 +984,7 @@ impl EditorApp {
                     let kx = l + (o.quality - 1) as f32 / 99.0 * (rr - l);
                     ui.painter().line_segment([pos2(l, cy), pos2(rr, cy)], Stroke::new(2.0_f32, white(55)));
                     ui.painter().line_segment([pos2(l, cy), pos2(kx, cy)], Stroke::new(2.0_f32, white(210)));
-                    ui.painter().circle_filled(pos2(kx, cy), 7.0, Color32::WHITE);
+                    ui.painter().circle(pos2(kx, cy), 5.0, rgba(84, 88, 94, 255), Stroke::new(1.2_f32, rgba(212, 208, 206, 255)));
                     ui.painter().text(at(398.0, 168.0), Align2::RIGHT_CENTER, format!("{}%", o.quality), sans(12.0), white(225));
                 } else {
                     ui.painter().text(at(136.0, 168.0), Align2::LEFT_CENTER, "Lossless (always 100%)", sans(12.0), white(125));
@@ -950,7 +997,7 @@ impl EditorApp {
                 let tg = Rect::from_min_size(at(358.0, 211.0), vec2(40.0, 22.0));
                 let resp = ui.interact(tg, egui::Id::new("alpha"), Sense::click());
                 if can && resp.clicked() { o.transparent = !o.transparent; }
-                ui.painter().rect_filled(tg, 11.0, if on { ACCENT } else { white(if can { 40 } else { 16 }) });
+                ui.painter().rect_filled(tg, 11.0, if on { white(110) } else { white(if can { 40 } else { 16 }) });
                 let knob = if on { tg.right() - 11.0 } else { tg.left() + 11.0 };
                 ui.painter().circle_filled(pos2(knob, tg.center().y), 8.0, white(if can { 245 } else { 90 }));
                 if !can {
@@ -1152,15 +1199,12 @@ impl eframe::App for EditorApp {
             let hit = |ui: &mut egui::Ui, id: &str, rect: Rect| ui.interact(rect, egui::Id::new(id), Sense::click());
 
             // glass tint used by every floating surface (lets the real acrylic show through)
-            let glass_panel = rgba(34, 38, 42, 170);
-            let glass_bar = rgba(34, 38, 42, 180);
+            let glass_panel = rgba(34, 38, 42, 120);
+            let glass_bar = rgba(34, 38, 42, 128);
 
             // ---- 1. Acrylic window shell -------------------------------------------
-            let rad = 8.0;
-            // one even tone over the OS acrylic
-            paint.rect_filled(area, rad, if self.glass { rgba(146, 152, 162, 90) } else { rgba(108, 112, 120, 255) });
-            paint.rect_stroke(area, rad, Stroke::new(1.0_f32, white(55)), StrokeKind::Inside);
-            paint.line_segment([area.min + vec2(rad, 1.5), pos2(area.right() - rad, area.top() + 1.5)], Stroke::new(1.0_f32, white(36)));
+            // Windows rounds the corners itself; drawing our own edge leaves a pale line
+            paint.rect_filled(area, 0.0, if self.glass { rgba(112, 118, 130, 40) } else { rgba(78, 82, 90, 255) });
 
             let win_drag = ui.interact(rc(0.0, 0.0, w, 76.0), egui::Id::new("win_drag"), Sense::click_and_drag());
             let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
@@ -1215,8 +1259,8 @@ impl eframe::App for EditorApp {
                 }
             }
             let logo = self.logo.get_or_insert_with(|| {
-                let img = ColorImage::from_rgba_unmultiplied([64, 64], icon_rgba(64).as_raw());
-                ctx.load_texture("logo", img, TextureOptions::LINEAR)
+                let img = ColorImage::from_rgba_unmultiplied([128, 128], icon_rgba(128).as_raw());
+                ctx.load_texture("logo", img, smooth_tex())
             });
             egui::Image::new((logo.id(), vec2(32.0, 32.0))).paint_at(ui, rc(14.0, 14.0, 32.0, 32.0));
 
@@ -1879,6 +1923,45 @@ impl eframe::App for EditorApp {
                 }
                 if plus_clicked {
                     self.pick_and_load(ctx);
+                }
+            }
+
+            // ---- auto-hiding effects panel on the left
+            let fx_h = EFFECTS.len() as f32 * 42.0 + 34.0;
+            let fx_final = Rect::from_min_size(pos2(area.left() + 14.0, area.top() + (h - fx_h) * 0.5), vec2(86.0, fx_h));
+            let was_open: bool = ctx.data(|d| d.get_temp(egui::Id::new("fx_was"))).unwrap_or(false);
+            let zone = Rect::from_min_max(
+                pos2(area.left(), fx_final.top()),
+                pos2(if was_open { fx_final.right() + 12.0 } else { area.left() + 56.0 }, fx_final.bottom()),
+            );
+            let want = ctx.input(|i| i.pointer.hover_pos()).is_some_and(|p| zone.contains(p));
+            ctx.data_mut(|d| d.insert_temp(egui::Id::new("fx_was"), want));
+            let t = ctx.animate_bool_with_time(egui::Id::new("fx_vis"), want, 0.22);
+            let t = t * t * (3.0 - 2.0 * t);
+            if t < 0.98 {
+                let pill = Rect::from_center_size(pos2(area.left() + 14.0, fx_final.center().y), vec2(4.0, 48.0));
+                paint.rect_filled(pill, 2.0, white(110).gamma_multiply(1.0 - t));
+            }
+            if t > 0.01 {
+                let fr = fx_final.translate(vec2((t - 1.0) * 110.0, 0.0));
+                paint.rect_filled(fr, 14.0, glass_bar.gamma_multiply(t));
+                paint.rect_stroke(fr, 14.0, Stroke::new(1.0_f32, white(34).gamma_multiply(t)), StrokeKind::Inside);
+                paint.text(pos2(fr.center().x, fr.top() + 17.0), Align2::CENTER_CENTER, "EFFECTS", semibold(10.5), white(215).gamma_multiply(t));
+                for (i, name) in EFFECTS.iter().enumerate() {
+                    let tile = Rect::from_min_size(pos2(fr.left() + 9.0, fr.top() + 30.0 + i as f32 * 42.0), vec2(68.0, 36.0));
+                    let mut hovered = false;
+                    if t > 0.7 {
+                        let resp = ui.interact(tile, egui::Id::new(("fx", i)), Sense::click());
+                        hovered = resp.hovered();
+                        if hovered { ctx.set_cursor_icon(CursorIcon::PointingHand); }
+                        if resp.clicked() && self.active_idx.is_some() && self.grade.effect != i as u8 {
+                            self.history.push((self.grade, self.crop));
+                            self.grade.effect = i as u8;
+                        }
+                    }
+                    let on = self.grade.effect == i as u8;
+                    paint.rect_filled(tile, 7.0, white(if on { 52 } else if hovered { 28 } else { 12 }).gamma_multiply(t));
+                    paint.text(tile.center(), Align2::CENTER_CENTER, *name, semibold(11.0), white(if on { 255 } else { 175 }).gamma_multiply(t));
                 }
             }
 
