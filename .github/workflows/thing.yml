@@ -1,4 +1,4 @@
-name: Build Lumina (Windows)
+name: Build Candela (Windows)
 
 on:
   push:
@@ -24,7 +24,7 @@ jobs:
       - name: Cache Cargo dependencies and build artifacts
         uses: Swatinem/rust-cache@v2
         with:
-          key: lumina-windows-v1
+          key: candela-windows-v1
 
       - name: Check formatting
         run: cargo fmt --all -- --check
@@ -41,11 +41,11 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Copy-Item target\release\lumina.exe dist\lumina.exe
+          Copy-Item target\release\candela.exe dist\candela.exe
 
       - name: Upload Windows binary
         uses: actions/upload-artifact@v4
         with:
-          name: lumina-windows-x64
-          path: dist/lumina.exe
+          name: candela-windows-x64
+          path: dist/candela.exe
           if-no-files-found: error
