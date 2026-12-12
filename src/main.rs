@@ -14,8 +14,8 @@ use std::sync::Arc;
 use std::thread;
 
 // ---- Constants & helpers ----------------------------------------------------
-const APP_NAME: &str = "Lumina";
-const FROST: (u8, u8, u8, u8) = (0x3A, 0x40, 0x46, 0xA0);
+const APP_NAME: &str = "Candela";
+const FROST: (u8, u8, u8, u8) = (0x46, 0x3E, 0x40, 0x80);
 const ACCENT: Color32 = Color32::from_rgb(82, 168, 255);
 
 static HAS_SEMI: AtomicBool = AtomicBool::new(false);
@@ -97,18 +97,36 @@ fn grad_bar(p: &Painter, r: Rect, c0: Color32, c1: Color32) {
     p.add(m);
 }
 
-fn star(p: &Painter, c: Pos2, r: f32, col: Color32) {
-    let mut m = egui::Mesh::default();
-    m.colored_vertex(c, col);
-    for i in 0..10 {
-        let ang = -std::f32::consts::FRAC_PI_2 + i as f32 * std::f32::consts::PI / 5.0;
-        let rr = if i % 2 == 0 { r } else { r * 0.42 };
-        m.colored_vertex(pos2(c.x + rr * ang.cos(), c.y + rr * ang.sin()), col);
+/// Height-animated section body.
+fn collapse(ui: &mut egui::Ui, key: &str, open: bool, add: impl FnOnce(&mut egui::Ui)) {
+    let id = egui::Id::new(("collapse", key));
+    let t = ui.ctx().animate_bool_with_time(id, open, 0.2);
+    if t <= 0.0 {
+        return;
     }
-    for i in 0..10u32 {
-        m.add_triangle(0, 1 + i, 1 + ((i + 1) % 10));
+    let t = t * t * (3.0 - 2.0 * t);
+    let full: f32 = ui.data(|d| d.get_temp(id)).unwrap_or(0.0);
+    let w = ui.available_width();
+    let start = ui.cursor().min;
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_size(start, vec2(w, 4000.0))));
+    if t < 1.0 {
+        let clip = Rect::from_min_size(start, vec2(w, full * t)).expand2(vec2(8.0, 0.0));
+        child.set_clip_rect(clip.intersect(ui.clip_rect()));
+        child.multiply_opacity(t);
     }
-    p.add(m);
+    add(&mut child);
+    let h = child.min_rect().height();
+    ui.data_mut(|d| d.insert_temp(id, h));
+    ui.allocate_space(vec2(w, h * t));
+}
+
+fn candle_icon(p: &Painter, r: Rect) {
+    p.rect_filled(r, 6.0, rgba(36, 30, 40, 255));
+    let c = r.center();
+    let flame = vec![c + vec2(0.0, -8.0), c + vec2(4.5, -0.5), c + vec2(3.0, 3.5), c + vec2(0.0, 5.0), c + vec2(-3.0, 3.5), c + vec2(-4.5, -0.5)];
+    p.add(Shape::convex_polygon(flame, rgba(255, 176, 66, 255), Stroke::NONE));
+    p.circle_filled(c + vec2(0.0, 2.0), 2.0, rgba(255, 236, 180, 255));
+    p.line_segment([c + vec2(-4.0, 8.0), c + vec2(4.0, 8.0)], Stroke::new(1.6_f32, white(200)));
 }
 
 fn curl_arrow(p: &Painter, c: Pos2, flip: bool, col: Color32) {
@@ -382,7 +400,7 @@ struct FilmItem {
     path: PathBuf,
     name: String,
     thumb: TextureHandle,
-    stars: u8,
+    born: f64,
     grade: Grade,
     crop: CropRect,
 }
@@ -629,11 +647,6 @@ impl EditorApp {
         }
     }
 
-    fn push_undo(&mut self) {
-        self.history.push((self.grade, self.crop));
-        self.redo_stack.clear();
-    }
-
     fn undo(&mut self) {
         if let Some((g, c)) = self.history.pop() {
             self.redo_stack.push((self.grade, self.crop));
@@ -663,7 +676,7 @@ impl EditorApp {
         let before = self.filmstrip.len();
         for path in paths {
             if let Ok(dyn_img) = image::open(&path) {
-                let thumb_rgba = dyn_img.thumbnail(140, 96).to_rgba8();
+                let thumb_rgba = dyn_img.thumbnail(200, 140).to_rgba8();
                 let (tw, th) = thumb_rgba.dimensions();
                 let t_img = ColorImage::from_rgba_unmultiplied([tw as usize, th as usize], thumb_rgba.as_raw());
                 let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "Photo".into());
@@ -672,7 +685,7 @@ impl EditorApp {
                     path,
                     name,
                     thumb: handle,
-                    stars: 4,
+                    born: ctx.input(|i| i.time),
                     grade: Grade::default(),
                     crop: CropRect::default(),
                 });
@@ -796,27 +809,29 @@ fn lr_slider(
         }
     }
 
-    p.text(pos2(rect.left(), rect.center().y), Align2::LEFT_CENTER, label, sans(11.0), white(225));
+    p.text(pos2(rect.left(), rect.center().y), Align2::LEFT_CENTER, label, sans(11.0), white(200));
 
     let cy = rect.center().y;
     if track_r > track_l {
         let t = ((*val - min) / (max - min)).clamp(0.0, 1.0);
         let zt = ((default - min) / (max - min)).clamp(0.0, 1.0);
+        let time = if resp.dragged() { 0.0 } else { 0.16 };
+        let t = ui.ctx().animate_value_with_time(egui::Id::new(("knob", label)), t, time);
         let x_val = track_l + t * (track_r - track_l);
         let x_zero = track_l + zt * (track_r - track_l);
 
         if let Some((c0, c1)) = grad {
             grad_bar(p, Rect::from_min_max(pos2(track_l, cy - 1.4), pos2(track_r, cy + 1.4)), c0, c1);
         } else {
-            p.rect_filled(Rect::from_min_max(pos2(track_l, cy - 0.8), pos2(track_r, cy + 0.8)), 0.8_f32, white(70));
+            p.rect_filled(Rect::from_min_max(pos2(track_l, cy - 0.6), pos2(track_r, cy + 0.6)), 0.6_f32, white(48));
             p.rect_filled(
-                Rect::from_min_max(pos2(x_zero.min(x_val), cy - 1.1), pos2(x_zero.max(x_val), cy + 1.1)),
-                1.1_f32,
-                white(225),
+                Rect::from_min_max(pos2(x_zero.min(x_val), cy - 0.8), pos2(x_zero.max(x_val), cy + 0.8)),
+                0.8_f32,
+                white(140),
             );
         }
-        let r_thumb = 5.2 + hover_t * 0.8;
-        p.circle(pos2(x_val, cy), r_thumb, rgba(46, 48, 52, 245), Stroke::new(1.5_f32, rgba(244, 244, 246, 255)));
+        let r_thumb = 4.6 + hover_t * 1.0;
+        p.circle(pos2(x_val, cy), r_thumb, rgba(46, 48, 52, 245), Stroke::new(1.3_f32, rgba(232, 232, 236, 255)));
     }
 
     let val_col = if (*val - default).abs() > 0.005 { white(235) } else { white(155) };
@@ -865,27 +880,65 @@ impl eframe::App for EditorApp {
 
             // ---- 1. Acrylic window shell -------------------------------------------
             let rad = 10.0;
-            paint.rect_filled(area, rad, rgba(26, 30, 34, if self.glass { 38 } else { 238 }));
+            let a = if self.glass { 1.0 } else { 3.0 };
+            paint.rect_filled(area, rad, rgba(26, 24, 30, if self.glass { 20 } else { 255 }));
+            let mut bg = egui::Mesh::default();
+            let tints = [
+                (area.left_top(), rgba(150, 140, 172, (34.0 * a) as u8)),
+                (area.right_top(), rgba(188, 160, 150, (30.0 * a) as u8)),
+                (area.right_bottom(), rgba(120, 84, 62, (44.0 * a) as u8)),
+                (area.left_bottom(), rgba(74, 62, 74, (40.0 * a) as u8)),
+            ];
+            for (pos, col) in tints {
+                bg.colored_vertex(pos, col);
+            }
+            bg.add_triangle(0, 1, 2);
+            bg.add_triangle(0, 2, 3);
+            paint.add(Shape::mesh(bg));
             paint.rect_stroke(area, rad, Stroke::new(1.0_f32, white(28)), StrokeKind::Inside);
 
-            let win_drag = ui.interact(rc(0.0, 0.0, w - 84.0, 76.0), egui::Id::new("win_drag"), Sense::click_and_drag());
+            let win_drag = ui.interact(rc(0.0, 0.0, w, 76.0), egui::Id::new("win_drag"), Sense::click_and_drag());
             if win_drag.drag_started() {
                 ctx.send_viewport_cmd(ViewportCommand::StartDrag);
             }
-            let (min_r, close_r) = (rc(w - 74.0, 2.0, 30.0, 24.0), rc(w - 42.0, 2.0, 30.0, 24.0));
-            let (min_hit, close_hit) = (hit(ui, "min", min_r), hit(ui, "close", close_r));
-            if min_hit.hovered() { paint.rect_filled(min_r, 6.0, white(30)); }
-            if close_hit.hovered() { paint.rect_filled(close_r, 6.0, rgba(232, 17, 35, 210)); }
-            {
-                let c = min_r.center();
-                paint.line_segment([c - vec2(5.0, 0.0), c + vec2(5.0, 0.0)], Stroke::new(1.3_f32, white(210)));
-                let c = close_r.center();
-                let st = Stroke::new(1.4_f32, white(230));
-                paint.line_segment([c - vec2(4.5, 4.5), c + vec2(4.5, 4.5)], st);
-                paint.line_segment([c - vec2(4.5, -4.5), c + vec2(4.5, -4.5)], st);
+            let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+            if win_drag.double_clicked() {
+                ctx.send_viewport_cmd(ViewportCommand::Maximized(!maximized));
             }
-            if min_hit.clicked() { ctx.send_viewport_cmd(ViewportCommand::Minimized(true)); }
-            if close_hit.clicked() { ctx.send_viewport_cmd(ViewportCommand::Close); }
+
+            // macOS traffic lights, glyphs appear when the group is hovered
+            let group = rc(10.0, 8.0, 68.0, 24.0);
+            let gt = hv(ctx, "lights", ui.rect_contains_pointer(group));
+            let cols = [rgba(255, 95, 87, 255), rgba(254, 188, 46, 255), rgba(40, 200, 64, 255)];
+            for (i, col) in cols.into_iter().enumerate() {
+                let c = area.min + vec2(22.0 + 20.0 * i as f32, 20.0);
+                let resp = hit(ui, ["close", "min", "max"][i], Rect::from_center_size(c, vec2(18.0, 20.0)));
+                paint.circle_filled(c, 6.0, col);
+                let st = Stroke::new(1.2_f32, rgba(60, 20, 10, (190.0 * gt) as u8));
+                let line = |x: f32, y: f32, x2: f32, y2: f32| {
+                    paint.line_segment([c + vec2(x, y), c + vec2(x2, y2)], st);
+                };
+                match i {
+                    0 => {
+                        line(-2.5, -2.5, 2.5, 2.5);
+                        line(-2.5, 2.5, 2.5, -2.5);
+                    }
+                    1 => line(-3.0, 0.0, 3.0, 0.0),
+                    _ => {
+                        line(-3.0, 0.0, 3.0, 0.0);
+                        line(0.0, -3.0, 0.0, 3.0);
+                    }
+                }
+                if resp.clicked() {
+                    ctx.send_viewport_cmd(match i {
+                        0 => ViewportCommand::Close,
+                        1 => ViewportCommand::Minimized(true),
+                        _ => ViewportCommand::Maximized(!maximized),
+                    });
+                }
+            }
+            candle_icon(&paint, rc(16.0, 40.0, 24.0, 24.0));
+            paint.text(area.min + vec2(48.0, 52.0), Align2::LEFT_CENTER, APP_NAME, semibold(13.0), white(245));
 
             // ---- 2. Layout --------------------------------------------------------------
             let panel_w = (235.0 * s).clamp(210.0, 270.0);
@@ -898,14 +951,18 @@ impl eframe::App for EditorApp {
             let stage_w = (stage_right - stage_left).max(260.0);
 
             // ---- 3. Inspector glass -------------------------------------------------------
+            let shadow = egui::epaint::Shadow { offset: [0, 8], blur: 28, spread: 0, color: rgba(0, 0, 0, 70) };
+            paint.add(shadow.as_shape(panel_rect, 12.0));
             paint.rect_filled(panel_rect, 12.0, glass_panel);
 
             // ---- 4. Top bar (three clusters with real breathing room) --------------------
-            let bar_w = (stage_w * 0.88).clamp(700.0, 860.0).min(stage_w);
+            let bar_min_x = area.left() + 128.0;
+            let bar_w = (stage_w * 0.88).clamp(700.0, 860.0).min(stage_right - bar_min_x);
             let bar_rect = Rect::from_min_size(
-                pos2(stage_left + (stage_w - bar_w) * 0.5, area.top() + 28.0),
+                pos2((stage_left + (stage_w - bar_w) * 0.5).max(bar_min_x), area.top() + 28.0),
                 vec2(bar_w, 46.0),
             );
+            paint.add(shadow.as_shape(bar_rect, 12.0));
             paint.rect_filled(bar_rect, 12.0, glass_bar);
             let cy = bar_rect.center().y;
             let pad = 14.0;
@@ -950,9 +1007,9 @@ impl eframe::App for EditorApp {
             let undo_r = Rect::from_center_size(pos2(redo_r.left() - 2.0 - 15.0, cy), vec2(30.0, 30.0));
 
             // middle cluster: crop, before/after, zoom (centred in the free space)
-            let mid_w = 56.0 + 14.0 + 108.0 + 14.0 + 44.0;
+            let mid_w = 30.0 + 14.0 + 108.0 + 14.0 + 44.0;
             let mid_left = left_end + ((undo_r.left() - left_end) - mid_w) * 0.5;
-            let crop_r = Rect::from_min_size(pos2(mid_left, cy - 15.0), vec2(56.0, 30.0));
+            let crop_r = Rect::from_min_size(pos2(mid_left, cy - 15.0), vec2(30.0, 30.0));
             let ba_r = Rect::from_min_size(pos2(crop_r.right() + 14.0, cy - 15.0), vec2(108.0, 30.0));
             let zoom_c = pos2(ba_r.right() + 14.0 + 22.0, cy);
 
@@ -968,7 +1025,18 @@ impl eframe::App for EditorApp {
             if self.crop_mode {
                 paint.rect_stroke(crop_r, 8.0, Stroke::new(1.2_f32, ACCENT), StrokeKind::Inside);
             }
-            paint.text(crop_r.center(), Align2::CENTER_CENTER, "Crop", semibold(11.0), white(240));
+            {
+                let c = crop_r.center();
+                let st = Stroke::new(1.5_f32, white(235));
+                let line = |x: f32, y: f32, x2: f32, y2: f32| {
+                    paint.line_segment([c + vec2(x, y), c + vec2(x2, y2)], st);
+                };
+                line(-4.0, -8.0, -4.0, 4.0);
+                line(-4.0, 4.0, 8.0, 4.0);
+                line(-8.0, -4.0, 4.0, -4.0);
+                line(4.0, -4.0, 4.0, 8.0);
+            }
+            let crop_hit = crop_hit.on_hover_text("Crop");
             if crop_hit.clicked() {
                 self.crop_mode = !self.crop_mode;
             }
@@ -981,7 +1049,9 @@ impl eframe::App for EditorApp {
             let a_hit = hit(ui, "after_btn", after_half);
             if b_hit.hovered() || a_hit.hovered() { ctx.set_cursor_icon(CursorIcon::PointingHand); }
             let sel_half = if self.before_mode { before_half } else { after_half };
-            paint.rect_filled(sel_half.shrink(2.5), 6.0, white(52));
+            let sel_x = ctx.animate_value_with_time(egui::Id::new("ba_pill"), sel_half.left() - ba_r.left(), 0.18);
+            let pill = Rect::from_min_size(pos2(ba_r.left() + sel_x, ba_r.top()), sel_half.size());
+            paint.rect_filled(pill.shrink(2.5), 6.0, white(52));
             paint.text(before_half.center(), Align2::CENTER_CENTER, "Before", semibold(11.0), if self.before_mode { white(255) } else { white(150) });
             paint.text(after_half.center(), Align2::CENTER_CENTER, "After", semibold(11.0), if !self.before_mode { white(255) } else { white(150) });
             if b_hit.clicked() { self.before_mode = true; }
@@ -1027,7 +1097,7 @@ impl eframe::App for EditorApp {
             }
 
             // ---- 5. Inspector content ---------------------------------------------------
-            let row_h = (21.5 * s).clamp(19.0, 23.0);
+            let row_h = (20.0 * s).clamp(18.0, 21.0);
             let mut p_ui = ui.new_child(egui::UiBuilder::new().max_rect(panel_rect.shrink2(vec2(14.0 * s, 12.0))));
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
@@ -1038,36 +1108,40 @@ impl eframe::App for EditorApp {
                     ui.add_space(4.0 * s);
 
                     // histogram
-                    let (hr, _) = ui.allocate_exact_size(vec2(ui.available_width(), 66.0 * s), Sense::hover());
+                    let (hr, _) = ui.allocate_exact_size(vec2(ui.available_width(), 60.0 * s), Sense::hover());
                     let hp = ui.painter().clone();
                     for q in 1..4 {
                         let gx = hr.left() + hr.width() * (q as f32 / 4.0);
                         hp.line_segment([pos2(gx, hr.top()), pos2(gx, hr.bottom())], Stroke::new(0.6_f32, white(12)));
                     }
-                    let max_c = self
-                        .hist
-                        .0
-                        .iter()
-                        .chain(self.hist.1.iter())
-                        .chain(self.hist.2.iter())
-                        .copied()
-                        .max()
-                        .unwrap_or(0)
-                        .max(1) as f32;
                     if self.active_idx.is_some() {
-                        let draw_channel = |bins: &[u32; 64], col: Color32, line: Color32| {
-                            let mut pts = Vec::with_capacity(64);
-                            for (i, &c) in bins.iter().enumerate() {
-                                let x = hr.left() + (i as f32 / 63.0) * hr.width();
-                                let y = hr.bottom() - ((c as f32 / max_c).sqrt()) * (hr.height() - 2.0);
-                                pts.push(pos2(x, y));
-                            }
-                            fill_under(&hp, &pts, hr.bottom(), col);
-                            hp.add(Shape::line(pts, Stroke::new(1.0_f32, line)));
+                        let smooth = |b: &[u32; 64]| -> [f32; 64] {
+                            std::array::from_fn(|i| {
+                                let at = |d: isize| b[(i as isize + d).clamp(0, 63) as usize] as f32;
+                                (at(-2) + 4.0 * at(-1) + 6.0 * at(0) + 4.0 * at(1) + at(2)) / 16.0
+                            })
                         };
-                        draw_channel(&self.hist.0, rgba(235, 85, 85, 95), rgba(235, 95, 85, 210));
-                        draw_channel(&self.hist.1, rgba(85, 220, 120, 95), rgba(95, 225, 125, 210));
-                        draw_channel(&self.hist.2, rgba(85, 155, 255, 105), rgba(95, 165, 255, 220));
+                        let ch = [smooth(&self.hist.0), smooth(&self.hist.1), smooth(&self.hist.2)];
+                        // ignore the clipped end bins so one spike can't flatten the whole graph
+                        let max_c = ch.iter().flat_map(|c| c[2..62].iter()).fold(1.0_f32, |m, &v| m.max(v));
+                        let lum: [f32; 64] = std::array::from_fn(|i| ch[0][i].min(ch[1][i]).min(ch[2][i]));
+                        let draw_channel = |bins: &[f32; 64], col: Color32, line: Color32| {
+                            let pts: Vec<Pos2> = bins
+                                .iter()
+                                .enumerate()
+                                .map(|(i, &v)| {
+                                    let x = hr.left() + (i as f32 / 63.0) * hr.width();
+                                    let y = hr.bottom() - (v / max_c).min(1.0).powf(0.7) * (hr.height() - 4.0);
+                                    pos2(x, y)
+                                })
+                                .collect();
+                            fill_under(&hp, &pts, hr.bottom(), col);
+                            hp.add(Shape::line(pts, Stroke::new(0.9_f32, line)));
+                        };
+                        draw_channel(&ch[2], rgba(88, 140, 230, 68), rgba(110, 165, 245, 190));
+                        draw_channel(&ch[1], rgba(90, 190, 130, 52), rgba(115, 205, 150, 170));
+                        draw_channel(&ch[0], rgba(215, 105, 90, 52), rgba(230, 125, 105, 170));
+                        draw_channel(&lum, rgba(190, 190, 196, 36), rgba(210, 210, 216, 90));
                     }
 
                     let sec_hdr = |ui: &mut egui::Ui, title: &str, open: &mut bool| {
@@ -1109,19 +1183,19 @@ impl eframe::App for EditorApp {
                     // ---- LIGHT
                     divider(ui, 14.0 * s);
                     sec_hdr(ui, "Light", &mut self.open_light);
-                    if self.open_light {
+                    collapse(ui, "light", self.open_light, |ui| {
                         lr_slider(ui, "Exposure", &mut self.grade.exposure, -4.0, 4.0, 0.0, f2, &mut self.history, snap_g, snap_c, None);
                         lr_slider(ui, "Contrast", &mut self.grade.contrast, -100.0, 100.0, 0.0, f0, &mut self.history, snap_g, snap_c, None);
                         lr_slider(ui, "Highlights", &mut self.grade.highlights, -100.0, 100.0, 0.0, f0, &mut self.history, snap_g, snap_c, None);
                         lr_slider(ui, "Shadows", &mut self.grade.shadows, -100.0, 100.0, 0.0, f0, &mut self.history, snap_g, snap_c, None);
                         lr_slider(ui, "Whites", &mut self.grade.whites, -100.0, 100.0, 0.0, f0, &mut self.history, snap_g, snap_c, None);
                         lr_slider(ui, "Blacks", &mut self.grade.blacks, -100.0, 100.0, 0.0, f0, &mut self.history, snap_g, snap_c, None);
-                    }
+                    });
 
                     // ---- COLOR (+ working HSL)
                     divider(ui, 9.0 * s);
                     sec_hdr(ui, "Color", &mut self.open_color);
-                    if self.open_color {
+                    collapse(ui, "color", self.open_color, |ui| {
                         lr_slider(ui, "Temp", &mut self.grade.temp, -100.0, 100.0, 0.0, fkelvin, &mut self.history, snap_g, snap_c,
                             Some((rgba(62, 112, 226, 255), rgba(224, 204, 72, 255))));
                         lr_slider(ui, "Tint", &mut self.grade.tint, -100.0, 100.0, 0.0, f0, &mut self.history, snap_g, snap_c,
@@ -1163,12 +1237,12 @@ impl eframe::App for EditorApp {
                             lr_slider(ui, "Lum", &mut self.grade.hsl[sel][2], -100.0, 100.0, 0.0, f0, &mut self.history, snap_g, snap_c,
                                 Some((mix(col, Color32::BLACK, 0.7), mix(col, Color32::WHITE, 0.7))));
                         }
-                    }
+                    });
 
                     // ---- TONE CURVE (click to add a point, drag to move, double-click a point to remove it)
                     divider(ui, 9.0 * s);
                     sec_hdr(ui, "Tone Curve", &mut self.open_curve);
-                    if self.open_curve {
+                    collapse(ui, "curve", self.open_curve, |ui| {
                         ui.add_space(6.0 * s);
                         let wfull = ui.available_width();
                         let side = wfull * 0.632;
@@ -1182,6 +1256,7 @@ impl eframe::App for EditorApp {
                             for i in 0..64 {
                                 let v = (self.hist.0[i] + self.hist.1[i] + self.hist.2[i]) as f32 / 3.0;
                                 let x = cr.left() + (i as f32 / 63.0) * cr.width();
+                                let max_c = self.hist.0.iter().chain(&self.hist.1).chain(&self.hist.2).copied().max().unwrap_or(0).max(1) as f32;
                                 let y = cr.bottom() - (v / max_c).sqrt() * cr.height() * 0.8;
                                 sil.push(pos2(x, y));
                             }
@@ -1201,8 +1276,8 @@ impl eframe::App for EditorApp {
                         let nearest = |pp: Pos2, c: &Curve| -> Option<usize> {
                             let mut best = None;
                             let mut bd = 12.0;
-                            for i in 0..c.n {
-                                let d = (to_scr(c.pts[i]) - pp).length();
+                            for (i, &pt) in c.pts.iter().enumerate().take(c.n) {
+                                let d = (to_scr(pt) - pp).length();
                                 if d < bd { bd = d; best = Some(i); }
                             }
                             best
@@ -1265,17 +1340,17 @@ impl eframe::App for EditorApp {
                             let fill = if self.curve_sel == i { rgba(244, 244, 246, 255) } else { rgba(46, 48, 52, 245) };
                             cp.circle(c, 4.2, fill, Stroke::new(1.5_f32, rgba(244, 244, 246, 255)));
                         }
-                    }
+                    });
 
                     // ---- DETAIL
                     divider(ui, 15.0 * s);
                     sec_hdr(ui, "Detail", &mut self.open_detail);
-                    if self.open_detail {
+                    collapse(ui, "detail", self.open_detail, |ui| {
                         lr_slider(ui, "Texture", &mut self.grade.texture, -100.0, 100.0, 0.0, f0, &mut self.history, snap_g, snap_c, None);
                         lr_slider(ui, "Clarity", &mut self.grade.clarity, -100.0, 100.0, 0.0, f0, &mut self.history, snap_g, snap_c, None);
                         lr_slider(ui, "Dehaze", &mut self.grade.dehaze, -100.0, 100.0, 0.0, f0, &mut self.history, snap_g, snap_c, None);
                         lr_slider(ui, "Vignette", &mut self.grade.vignette, -100.0, 100.0, 0.0, f0, &mut self.history, snap_g, snap_c, None);
-                    }
+                    });
                     ui.add_space(10.0);
                 });
 
@@ -1289,7 +1364,6 @@ impl eframe::App for EditorApp {
             st_ui.set_clip_rect(stage_rect.expand(2.0).intersect(st_ui.clip_rect()));
             let sp = st_ui.painter().clone();
 
-            let mut want_pick = false;
             let full_w = self.full_res.as_ref().map(|f| f.width() as f32).unwrap_or(1.0);
             let tex_opt = if self.before_mode { self.orig_tex.as_ref() } else { self.edit_tex.as_ref() };
             if let Some(tex) = tex_opt {
@@ -1358,33 +1432,15 @@ impl eframe::App for EditorApp {
                     }
                 }
             } else {
-                // empty state: one big 16:9 "photo" tile with a plus
                 self.view_pct = 100.0;
-                let tw = (stage_rect.width() * 0.5)
-                    .clamp(260.0, 560.0)
-                    .min(stage_rect.height() * 16.0 / 9.0 * 0.9);
-                let tile = Rect::from_center_size(stage_rect.center(), vec2(tw, tw * 9.0 / 16.0));
-                let th = hit(ui, "empty_tile", tile);
-                let tt = hv(ctx, "tile", th.hovered());
-                if th.hovered() { ctx.set_cursor_icon(CursorIcon::PointingHand); }
-                paint.rect_filled(tile, 14.0, rgba(28, 31, 36, lerp_a(110, 150, tt)));
-                paint.rect_stroke(tile, 14.0, Stroke::new(1.5_f32, white(lerp_a(44, 96, tt))), StrokeKind::Inside);
-                let c = tile.center();
-                let st = Stroke::new(2.6_f32, white(lerp_a(175, 250, tt)));
-                paint.line_segment([c - vec2(16.0, 0.0), c + vec2(16.0, 0.0)], st);
-                paint.line_segment([c - vec2(0.0, 16.0), c + vec2(0.0, 16.0)], st);
-                if th.clicked() { want_pick = true; }
-            }
-            if want_pick {
-                self.pick_and_load(ctx);
             }
 
             // ---- 7. Auto-hiding filmstrip with + import button ------------------------------
             let n = self.filmstrip.len();
             let strip_h = 70.0;
-            let plus_sz = 40.0;
-            let cell_pitch = 73.0;
-            let content_w = n as f32 * cell_pitch;
+            let cell = vec2(78.0, 44.0); // 16:9
+            let cell_pitch = cell.x + 10.0;
+            let content_w = (n + 1) as f32 * cell_pitch - 10.0;
             let strip_w = (stage_w * 0.647).clamp(340.0, 760.0).min(stage_w);
             let strip_final = Rect::from_min_size(
                 pos2(stage_left + (stage_w - strip_w) * 0.5, area.bottom() - 29.0 - strip_h),
@@ -1393,7 +1449,7 @@ impl eframe::App for EditorApp {
 
             let pointer = ctx.input(|i| i.pointer.hover_pos());
             let zone = Rect::from_min_max(pos2(stage_left, area.bottom() - 125.0), pos2(stage_right, area.bottom()));
-            let in_zone = pointer.map_or(false, |p| zone.contains(p));
+            let in_zone = pointer.is_some_and(|p| zone.contains(p));
             if !in_zone {
                 self.strip_suppressed = false;
             }
@@ -1417,31 +1473,9 @@ impl eframe::App for EditorApp {
 
                 paint.rect_filled(sr, 14.0, glass_bar.gamma_multiply(t));
 
-                let plus_r = Rect::from_center_size(pos2(sr.right() - 12.0 - plus_sz * 0.5, sr.top() + 34.0), vec2(plus_sz, plus_sz));
-                let divider_x = plus_r.left() - 9.0;
-                paint.line_segment(
-                    [pos2(divider_x, sr.top() + 16.0), pos2(divider_x, sr.bottom() - 16.0)],
-                    Stroke::new(1.0_f32, white(28).gamma_multiply(t)),
-                );
-                let mut plus_clicked = false;
-                let mut pt = 0.0;
-                if interactive {
-                    let ph = hit(ui, "strip_plus", plus_r);
-                    pt = hv(ctx, "strip_plus", ph.hovered());
-                    if ph.hovered() { ctx.set_cursor_icon(CursorIcon::PointingHand); }
-                    plus_clicked = ph.clicked();
-                }
-                paint.rect_filled(plus_r, 10.0, white(lerp_a(18, 40, pt)).gamma_multiply(t));
-                {
-                    let c = plus_r.center();
-                    let st = Stroke::new(2.0_f32, white(240).gamma_multiply(t));
-                    paint.line_segment([c - vec2(7.0, 0.0), c + vec2(7.0, 0.0)], st);
-                    paint.line_segment([c - vec2(0.0, 7.0), c + vec2(0.0, 7.0)], st);
-                }
-
-                let inner = Rect::from_min_max(pos2(sr.left() + 12.0, sr.top()), pos2(divider_x - 9.0, sr.bottom()));
+                let inner = sr.shrink2(vec2(12.0, 0.0));
                 let max_scroll = (content_w - inner.width()).max(0.0);
-                if interactive && pointer.map_or(false, |p| sr.contains(p)) {
+                if interactive && pointer.is_some_and(|p| sr.contains(p)) {
                     let d = ctx.input(|i| i.smooth_scroll_delta);
                     self.strip_scroll -= d.x + d.y;
                 }
@@ -1451,40 +1485,65 @@ impl eframe::App for EditorApp {
                 st.set_clip_rect(inner.intersect(st.clip_rect()));
                 let tp = st.painter().clone();
 
+                // centred while it fits, scrolls once it doesn't
+                let pad = ((inner.width() - content_w) * 0.5).max(0.0);
+                let pad = ctx.animate_value_with_time(egui::Id::new("strip_pad"), pad, 0.22);
+                let x0 = inner.left() + pad - self.strip_scroll;
+                let top = sr.center().y - cell.y * 0.5;
+                let now = ctx.input(|i| i.time);
+
                 let mut clicked: Option<usize> = None;
                 for i in 0..n {
-                    let x = inner.left() + i as f32 * cell_pitch - self.strip_scroll;
-                    let cell = Rect::from_min_size(pos2(x, sr.top() + 13.0), vec2(64.0, 42.0));
-                    if cell.right() < inner.left() || cell.left() > inner.right() {
+                    let base = Rect::from_min_size(pos2(x0 + i as f32 * cell_pitch, top), cell);
+                    if base.right() < inner.left() || base.left() > inner.right() {
                         continue;
                     }
                     let is_sel = self.active_idx == Some(i);
+                    let mut hovered = false;
                     if interactive {
-                        let r = ui.interact(cell.intersect(inner), egui::Id::new(("film", i)), Sense::click());
-                        if r.hovered() { ctx.set_cursor_icon(CursorIcon::PointingHand); }
+                        let r = ui.interact(base.intersect(inner), egui::Id::new(("film", i)), Sense::click());
+                        hovered = r.hovered();
+                        if hovered { ctx.set_cursor_icon(CursorIcon::PointingHand); }
                         if r.clicked() { clicked = Some(i); }
                     }
-                    let draw_r = if is_sel { Rect::from_center_size(cell.center(), vec2(66.0, 46.0)) } else { cell };
-                    let tex_id = self.filmstrip[i].thumb.id();
-                    let stars = self.filmstrip[i].stars;
-                    egui::Image::new((tex_id, draw_r.size()))
+                    let born = ((now - self.filmstrip[i].born) / 0.3).clamp(0.0, 1.0) as f32;
+                    if born < 1.0 { ctx.request_repaint(); }
+                    let lift = ctx.animate_bool_with_time(egui::Id::new(("lift", i)), is_sel || hovered, 0.14);
+                    let grow = 0.85 + 0.15 * born + 0.05 * lift;
+                    let draw_r = Rect::from_center_size(base.center(), cell * grow);
+                    let thumb = &self.filmstrip[i].thumb;
+                    // cover-crop so photos are never stretched
+                    let sz = thumb.size_vec2();
+                    let k = (sz.x / sz.y) / (cell.x / cell.y);
+                    let uv = vec2((1.0 / k).min(1.0), k.min(1.0));
+                    egui::Image::new((thumb.id(), draw_r.size()))
+                        .uv(Rect::from_center_size(pos2(0.5, 0.5), uv))
                         .corner_radius(6.0)
-                        .tint(Color32::WHITE.gamma_multiply((if is_sel { 1.0 } else { 0.8 }) * t))
+                        .tint(Color32::WHITE.gamma_multiply((0.78 + 0.22 * lift) * born * t))
                         .paint_at(&st, draw_r);
                     if is_sel {
-                        tp.rect_stroke(
-                            draw_r.expand(1.5),
-                            7.0,
-                            Stroke::new(1.5_f32, Color32::WHITE.gamma_multiply(t)),
-                            StrokeKind::Outside,
-                        );
-                        for q in 0..5 {
-                            let c = pos2(draw_r.center().x + (q as f32 - 2.0) * 7.0, sr.top() + 63.0);
-                            let col = if (q as u8) < stars { white(220) } else { white(60) };
-                            star(&tp, c, 2.8, col.gamma_multiply(t));
-                        }
+                        tp.rect_stroke(draw_r.expand(1.0), 7.0, Stroke::new(1.5_f32, Color32::WHITE.gamma_multiply(t)), StrokeKind::Outside);
                     }
                 }
+
+                // 16:9 import tile: centred when empty, after the last photo otherwise
+                let plus_r = Rect::from_min_size(pos2(x0 + n as f32 * cell_pitch, top), cell);
+                let mut plus_clicked = false;
+                let mut pt = 0.0;
+                if interactive && plus_r.intersects(inner) {
+                    let ph = ui.interact(plus_r.intersect(inner), egui::Id::new("strip_plus"), Sense::click());
+                    pt = hv(ctx, "strip_plus", ph.hovered());
+                    if ph.hovered() { ctx.set_cursor_icon(CursorIcon::PointingHand); }
+                    plus_clicked = ph.clicked();
+                }
+                let pr = plus_r.expand(pt * 1.5);
+                tp.rect_filled(pr, 7.0, white(lerp_a(20, 44, pt)).gamma_multiply(t));
+                tp.rect_stroke(pr, 7.0, Stroke::new(1.0_f32, white(lerp_a(50, 110, pt)).gamma_multiply(t)), StrokeKind::Inside);
+                let c = pr.center();
+                let pl = Stroke::new(1.8_f32, white(240).gamma_multiply(t));
+                tp.line_segment([c - vec2(7.0, 0.0), c + vec2(7.0, 0.0)], pl);
+                tp.line_segment([c - vec2(0.0, 7.0), c + vec2(0.0, 7.0)], pl);
+
                 if let Some(i) = clicked {
                     self.select_film(i, ctx);
                 }
@@ -1512,9 +1571,8 @@ impl eframe::App for EditorApp {
 // ---- Win32 Acrylic + DWM Hook ----------------------------------------------
 #[cfg(windows)]
 fn acrylic(hwnd: *mut core::ffi::c_void) -> bool {
-    use windows_sys::Win32::Graphics::Dwm::{DWMWA_WINDOW_CORNER_PREFERENCE, DwmExtendFrameIntoClientArea, DwmSetWindowAttribute};
+    use windows_sys::Win32::Graphics::Dwm::{DWMWA_WINDOW_CORNER_PREFERENCE, DwmSetWindowAttribute};
     use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryA};
-    use windows_sys::Win32::UI::Controls::MARGINS;
 
     #[repr(C)]
     struct Accent { state: i32, flags: i32, color: u32, anim: i32 }
@@ -1523,14 +1581,12 @@ fn acrylic(hwnd: *mut core::ffi::c_void) -> bool {
     type SetWca = unsafe extern "system" fn(*mut core::ffi::c_void, *mut Data) -> i32;
 
     unsafe {
-        let margins = MARGINS { cxLeftWidth: -1, cxRightWidth: -1, cyTopHeight: -1, cyBottomHeight: -1 };
-        let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
         let corner_pref: u32 = 2;
         let _ = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE as u32, (&corner_pref as *const u32).cast(), 4);
 
-        let user32 = LoadLibraryA(b"user32.dll\0".as_ptr());
+        let user32 = LoadLibraryA(c"user32.dll".as_ptr().cast());
         if user32.is_null() { return false; }
-        let Some(f) = GetProcAddress(user32, b"SetWindowCompositionAttribute\0".as_ptr()) else { return false };
+        let Some(f) = GetProcAddress(user32, c"SetWindowCompositionAttribute".as_ptr().cast()) else { return false };
         let f: SetWca = std::mem::transmute(f);
         let (r, g, b, a) = FROST;
         let mut acc = Accent {
