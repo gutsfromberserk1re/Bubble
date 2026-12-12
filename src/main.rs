@@ -33,10 +33,18 @@ fn semibold(size: f32) -> FontId {
 
 fn f0(v: f32) -> String { format!("{v:+.0}") }
 fn f2(v: f32) -> String { format!("{v:+.2}") }
-fn fpct(v: f32) -> String { format!("{v:.0}%") }
 fn fkelvin(v: f32) -> String { format!("{:.0}K", 5500.0 + v * 20.0) }
 
-/// Uses Segoe UI (closest thing to the reference's system font) when it exists on the machine.
+fn lerp_a(a: u8, b: u8, t: f32) -> u8 { (a as f32 + (b as f32 - a as f32) * t.clamp(0.0, 1.0)) as u8 }
+fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
+    Color32::from_rgb(lerp_a(a.r(), b.r(), t), lerp_a(a.g(), b.g(), t), lerp_a(a.b(), b.b(), t))
+}
+/// Very short hover fade so the UI feels alive but never laggy.
+fn hv(ctx: &egui::Context, id: &str, on: bool) -> f32 {
+    ctx.animate_bool_with_time(egui::Id::new(("hv", id)), on, 0.09)
+}
+
+/// Uses Segoe UI (closest to the reference's system font) when it exists on the machine.
 fn setup_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
     let mut changed = false;
@@ -59,36 +67,6 @@ fn setup_fonts(ctx: &egui::Context) {
     if changed {
         ctx.set_fonts(fonts);
     }
-}
-
-/// Soft pastel backdrop used until a photo is loaded (a loaded photo replaces it with its own blur).
-fn default_ambient(ctx: &egui::Context) -> TextureHandle {
-    let stops: [(f32, [f32; 3]); 5] = [
-        (0.0, [208.0, 202.0, 214.0]),
-        (0.30, [204.0, 190.0, 190.0]),
-        (0.58, [150.0, 142.0, 146.0]),
-        (0.80, [178.0, 176.0, 182.0]),
-        (1.0, [198.0, 198.0, 204.0]),
-    ];
-    let (w, h) = (32usize, 20usize);
-    let mut bytes = Vec::with_capacity(w * h * 4);
-    for y in 0..h {
-        let t = y as f32 / (h - 1) as f32;
-        let mut c = stops[4].1;
-        for i in 0..4 {
-            if t >= stops[i].0 && t <= stops[i + 1].0 {
-                let f = (t - stops[i].0) / (stops[i + 1].0 - stops[i].0);
-                for k in 0..3 {
-                    c[k] = stops[i].1[k] + (stops[i + 1].1[k] - stops[i].1[k]) * f;
-                }
-                break;
-            }
-        }
-        for _ in 0..w {
-            bytes.extend_from_slice(&[c[0] as u8, c[1] as u8, c[2] as u8, 255]);
-        }
-    }
-    ctx.load_texture("ambient_default", ColorImage::from_rgba_unmultiplied([w, h], &bytes), TextureOptions::LINEAR)
 }
 
 // NOTE: the default egui font has no glyphs for arrows / triangles / stars, so every icon is drawn as shapes.
@@ -135,123 +113,129 @@ fn star(p: &Painter, c: Pos2, r: f32, col: Color32) {
 
 fn curl_arrow(p: &Painter, c: Pos2, flip: bool, col: Color32) {
     let s = if flip { -1.0 } else { 1.0 };
-    let r = 4.6_f32;
+    let r = 5.0_f32;
     let mut pts = Vec::with_capacity(16);
     for i in 0..=14 {
         let a = -2.5 + (i as f32 / 14.0) * 3.7;
         pts.push(pos2(c.x + s * r * a.cos(), c.y + 1.0 + r * a.sin()));
     }
     let tip = pts[0];
-    p.add(Shape::line(pts, Stroke::new(1.2_f32, col)));
+    p.add(Shape::line(pts, Stroke::new(1.5_f32, col)));
     let a0 = -2.5_f32;
     let dir = vec2(s * a0.sin(), -a0.cos());
     for th in [0.65_f32, -0.65_f32] {
         let (sn, cs) = th.sin_cos();
         let d = vec2(dir.x * cs - dir.y * sn, dir.x * sn + dir.y * cs);
-        p.line_segment([tip, tip - d * 3.6], Stroke::new(1.2_f32, col));
+        p.line_segment([tip, tip - d * 4.0], Stroke::new(1.5_f32, col));
     }
 }
 
 fn folder_icon(p: &Painter, c: Pos2, col: Color32) {
-    let (l, r, t, b) = (c.x - 7.5, c.x + 7.5, c.y - 5.0, c.y + 5.5);
+    let (l, r, t, b) = (c.x - 8.0, c.x + 8.0, c.y - 5.5, c.y + 6.0);
     let pts = vec![
         pos2(l, b),
         pos2(l, t),
-        pos2(l + 5.5, t),
-        pos2(l + 7.5, t + 2.2),
-        pos2(r, t + 2.2),
+        pos2(l + 6.0, t),
+        pos2(l + 8.0, t + 2.4),
+        pos2(r, t + 2.4),
         pos2(r, b),
         pos2(l, b),
     ];
-    p.add(Shape::line(pts, Stroke::new(1.2_f32, col)));
+    p.add(Shape::line(pts, Stroke::new(1.5_f32, col)));
 }
 
 fn share_icon(p: &Painter, c: Pos2, col: Color32) {
-    let st = Stroke::new(1.2_f32, col);
+    let st = Stroke::new(1.5_f32, col);
     let pts = vec![
-        pos2(c.x - 4.5, c.y - 1.0),
-        pos2(c.x - 4.5, c.y + 5.0),
-        pos2(c.x + 4.5, c.y + 5.0),
-        pos2(c.x + 4.5, c.y - 1.0),
+        pos2(c.x - 5.0, c.y - 1.0),
+        pos2(c.x - 5.0, c.y + 5.5),
+        pos2(c.x + 5.0, c.y + 5.5),
+        pos2(c.x + 5.0, c.y - 1.0),
     ];
     p.add(Shape::line(pts, st));
-    p.line_segment([pos2(c.x, c.y + 2.5), pos2(c.x, c.y - 5.5)], st);
+    p.line_segment([pos2(c.x, c.y + 3.0), pos2(c.x, c.y - 6.0)], st);
     p.add(Shape::line(
-        vec![pos2(c.x - 2.6, c.y - 3.0), pos2(c.x, c.y - 5.6), pos2(c.x + 2.6, c.y - 3.0)],
+        vec![pos2(c.x - 3.0, c.y - 3.2), pos2(c.x, c.y - 6.2), pos2(c.x + 3.0, c.y - 3.2)],
         st,
     ));
 }
 
-// ---- Color Grade, Curve & Effect State -------------------------------------
+// ---- Tone curve (any number of points, kept monotone) -----------------------
+const MAX_PTS: usize = 8;
+
 #[derive(Clone, Copy, PartialEq)]
-struct Grade {
-    exposure: f32,
-    contrast: f32,
-    highlights: f32,
-    shadows: f32,
-    whites: f32,
-    blacks: f32,
-    temp: f32,
-    tint: f32,
-    vibrance: f32,
-    saturation: f32,
-    curve_lo: f32,  // output at x = 0.25 (default 0.25)
-    curve_mid: f32, // output at x = 0.50 (default 0.50)
-    curve_hi: f32,  // output at x = 0.75 (default 0.75)
-    texture: f32,
-    clarity: f32,
-    dehaze: f32,
-    vignette: f32,
-    grain: f32,
-    halftone: f32,
-    scanlines: f32,
-    chrome: f32,
+struct Curve {
+    n: usize,
+    pts: [(f32, f32); MAX_PTS],
 }
 
-impl Default for Grade {
+impl Default for Curve {
     fn default() -> Self {
-        Self {
-            exposure: 0.0,
-            contrast: 0.0,
-            highlights: 0.0,
-            shadows: 0.0,
-            whites: 0.0,
-            blacks: 0.0,
-            temp: 0.0,
-            tint: 0.0,
-            vibrance: 0.0,
-            saturation: 0.0,
-            curve_lo: 0.25,
-            curve_mid: 0.5,
-            curve_hi: 0.75,
-            texture: 0.0,
-            clarity: 0.0,
-            dehaze: 0.0,
-            vignette: 0.0,
-            grain: 0.0,
-            halftone: 0.0,
-            scanlines: 0.0,
-            chrome: 0.0,
-        }
+        let mut pts = [(0.0_f32, 0.0_f32); MAX_PTS];
+        pts[1] = (1.0, 1.0);
+        Self { n: 2, pts }
     }
 }
 
-/// Smooth monotone curve through (0,0) (.25,lo) (.5,mid) (.75,hi) (1,1).
-fn curve_eval(g: &Grade, x: f32) -> f32 {
-    let xs = [0.0_f32, 0.25, 0.5, 0.75, 1.0];
-    let ys = [0.0_f32, g.curve_lo, g.curve_mid, g.curve_hi, 1.0];
-    let x = x.clamp(0.0, 1.0);
-    let mut d = [0.0_f32; 4];
-    for i in 0..4 {
-        d[i] = (ys[i + 1] - ys[i]) / (xs[i + 1] - xs[i]);
+impl Curve {
+    fn is_identity(&self) -> bool {
+        self.n == 2 && self.pts[0] == (0.0, 0.0) && self.pts[1] == (1.0, 1.0)
     }
-    let mut m = [0.0_f32; 5];
+
+    fn insert(&mut self, x: f32, y: f32) -> usize {
+        let mut idx = 1;
+        while idx < self.n - 1 && self.pts[idx].0 < x { idx += 1; }
+        let mut k = self.n;
+        while k > idx {
+            self.pts[k] = self.pts[k - 1];
+            k -= 1;
+        }
+        self.pts[idx] = (x, y);
+        self.n += 1;
+        self.move_pt(idx, x, y);
+        idx
+    }
+
+    fn remove(&mut self, i: usize) {
+        for k in i..self.n - 1 {
+            self.pts[k] = self.pts[k + 1];
+        }
+        self.n -= 1;
+    }
+
+    /// Moves a point while keeping x ordered and y non-decreasing (a proper tone curve).
+    fn move_pt(&mut self, i: usize, x: f32, y: f32) {
+        if i >= self.n { return; }
+        let nx = if i == 0 {
+            0.0
+        } else if i == self.n - 1 {
+            1.0
+        } else {
+            x.clamp(self.pts[i - 1].0 + 0.03, self.pts[i + 1].0 - 0.03)
+        };
+        let lo = if i > 0 { self.pts[i - 1].1 } else { 0.0 };
+        let hi = if i + 1 < self.n { self.pts[i + 1].1 } else { 1.0 };
+        let ny = y.clamp(lo.min(hi), hi.max(lo));
+        self.pts[i] = (nx, ny);
+    }
+}
+
+fn curve_eval(c: &Curve, x: f32) -> f32 {
+    let n = c.n;
+    let x = x.clamp(0.0, 1.0);
+    if n < 2 { return x; }
+    let mut d = [0.0_f32; MAX_PTS];
+    for i in 0..n - 1 {
+        let dx = (c.pts[i + 1].0 - c.pts[i].0).max(1e-4);
+        d[i] = (c.pts[i + 1].1 - c.pts[i].1) / dx;
+    }
+    let mut m = [0.0_f32; MAX_PTS];
     m[0] = d[0];
-    m[4] = d[3];
-    for i in 1..4 {
+    m[n - 1] = d[n - 2];
+    for i in 1..n - 1 {
         m[i] = if d[i - 1] * d[i] <= 0.0 { 0.0 } else { (d[i - 1] + d[i]) * 0.5 };
     }
-    for i in 0..4 {
+    for i in 0..n - 1 {
         if d[i].abs() < 1e-6 {
             m[i] = 0.0;
             m[i + 1] = 0.0;
@@ -267,14 +251,16 @@ fn curve_eval(g: &Grade, x: f32) -> f32 {
         }
     }
     let mut i = 0;
-    while i < 3 && x > xs[i + 1] { i += 1; }
-    let h = xs[i + 1] - xs[i];
-    let t = (x - xs[i]) / h;
+    while i < n - 2 && x > c.pts[i + 1].0 { i += 1; }
+    let (x0, y0) = c.pts[i];
+    let (x1, y1) = c.pts[i + 1];
+    let h = (x1 - x0).max(1e-4);
+    let t = ((x - x0) / h).clamp(0.0, 1.0);
     let t2 = t * t;
     let t3 = t2 * t;
-    (2.0 * t3 - 3.0 * t2 + 1.0) * ys[i]
+    (2.0 * t3 - 3.0 * t2 + 1.0) * y0
         + (t3 - 2.0 * t2 + t) * h * m[i]
-        + (-2.0 * t3 + 3.0 * t2) * ys[i + 1]
+        + (-2.0 * t3 + 3.0 * t2) * y1
         + (t3 - t2) * h * m[i + 1]
 }
 
@@ -285,6 +271,97 @@ fn lut_sample(lut: &[f32], v: f32) -> f32 {
     let a = lut[i.min(255)];
     let b = lut[(i + 1).min(255)];
     a + (b - a) * f
+}
+
+// ---- HSL ---------------------------------------------------------------------
+const HSL_CENTERS: [f32; 8] = [0.0, 30.0, 60.0, 120.0, 180.0, 220.0, 270.0, 320.0];
+const HSL_HALF: [f32; 8] = [35.0, 30.0, 45.0, 65.0, 55.0, 50.0, 55.0, 45.0];
+const HSL_COLORS: [Color32; 8] = [
+    Color32::from_rgb(235, 64, 52),
+    Color32::from_rgb(242, 130, 48),
+    Color32::from_rgb(245, 204, 52),
+    Color32::from_rgb(76, 204, 102),
+    Color32::from_rgb(56, 198, 224),
+    Color32::from_rgb(68, 128, 245),
+    Color32::from_rgb(156, 88, 242),
+    Color32::from_rgb(235, 76, 168),
+];
+
+fn rgb_to_hsv(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
+    let mx = r.max(g).max(b);
+    let mn = r.min(g).min(b);
+    let d = mx - mn;
+    let h = if d < 1e-6 {
+        0.0
+    } else if mx == r {
+        60.0 * ((g - b) / d).rem_euclid(6.0)
+    } else if mx == g {
+        60.0 * ((b - r) / d + 2.0)
+    } else {
+        60.0 * ((r - g) / d + 4.0)
+    };
+    let s = if mx < 1e-6 { 0.0 } else { d / mx };
+    (h, s, mx)
+}
+
+fn hsv_to_rgb(h: f32, s: f32, v: f32) -> (f32, f32, f32) {
+    let c = v * s;
+    let hp = h.rem_euclid(360.0) / 60.0;
+    let x = c * (1.0 - ((hp % 2.0) - 1.0).abs());
+    let (r1, g1, b1) = match hp as i32 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    let m = v - c;
+    (r1 + m, g1 + m, b1 + m)
+}
+
+// ---- Color Grade --------------------------------------------------------------
+#[derive(Clone, Copy, PartialEq)]
+struct Grade {
+    exposure: f32,
+    contrast: f32,
+    highlights: f32,
+    shadows: f32,
+    whites: f32,
+    blacks: f32,
+    temp: f32,
+    tint: f32,
+    vibrance: f32,
+    saturation: f32,
+    curve: Curve,
+    hsl: [[f32; 3]; 8], // per color band: hue, saturation, luminance (-100..100)
+    texture: f32,
+    clarity: f32,
+    dehaze: f32,
+    vignette: f32,
+}
+
+impl Default for Grade {
+    fn default() -> Self {
+        Self {
+            exposure: 0.0,
+            contrast: 0.0,
+            highlights: 0.0,
+            shadows: 0.0,
+            whites: 0.0,
+            blacks: 0.0,
+            temp: 0.0,
+            tint: 0.0,
+            vibrance: 0.0,
+            saturation: 0.0,
+            curve: Curve::default(),
+            hsl: [[0.0; 3]; 8],
+            texture: 0.0,
+            clarity: 0.0,
+            dehaze: 0.0,
+            vignette: 0.0,
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -310,79 +387,7 @@ struct FilmItem {
     crop: CropRect,
 }
 
-struct EffectCard {
-    name: &'static str,
-    swatch: Color32,
-    is_active: fn(&Grade) -> bool,
-    toggle: fn(&mut Grade),
-}
-
-const EFFECTS_STRIP: &[EffectCard] = &[
-    EffectCard {
-        name: "Chrome",
-        swatch: Color32::from_rgb(130, 195, 255),
-        is_active: |g| g.chrome > 1.0,
-        toggle: |g| g.chrome = if g.chrome > 1.0 { 0.0 } else { 65.0 },
-    },
-    EffectCard {
-        name: "Halftone",
-        swatch: Color32::from_rgb(245, 195, 70),
-        is_active: |g| g.halftone > 1.0,
-        toggle: |g| g.halftone = if g.halftone > 1.0 { 0.0 } else { 55.0 },
-    },
-    EffectCard {
-        name: "Scanlines",
-        swatch: Color32::from_rgb(95, 225, 175),
-        is_active: |g| g.scanlines > 1.0,
-        toggle: |g| g.scanlines = if g.scanlines > 1.0 { 0.0 } else { 45.0 },
-    },
-    EffectCard {
-        name: "Grain",
-        swatch: Color32::from_rgb(235, 145, 95),
-        is_active: |g| g.grain > 1.0,
-        toggle: |g| g.grain = if g.grain > 1.0 { 0.0 } else { 32.0 },
-    },
-    EffectCard {
-        name: "Vignette",
-        swatch: Color32::from_rgb(175, 130, 245),
-        is_active: |g| g.vignette.abs() > 1.0,
-        toggle: |g| g.vignette = if g.vignette.abs() > 1.0 { 0.0 } else { -35.0 },
-    },
-    EffectCard {
-        name: "Portra",
-        swatch: Color32::from_rgb(245, 165, 110),
-        is_active: |g| (g.temp - 18.0).abs() < 1.0 && (g.highlights + 22.0).abs() < 1.0,
-        toggle: |g| {
-            let active = (g.temp - 18.0).abs() < 1.0 && (g.highlights + 22.0).abs() < 1.0;
-            if active {
-                g.temp = 0.0;
-                g.highlights = 0.0;
-                g.shadows = 0.0;
-            } else {
-                g.temp = 18.0;
-                g.highlights = -22.0;
-                g.shadows = 18.0;
-            }
-        },
-    },
-    EffectCard {
-        name: "Noir",
-        swatch: Color32::from_rgb(210, 215, 220),
-        is_active: |g| (g.saturation + 100.0).abs() < 1.0 && (g.contrast - 26.0).abs() < 1.0,
-        toggle: |g| {
-            let active = (g.saturation + 100.0).abs() < 1.0 && (g.contrast - 26.0).abs() < 1.0;
-            if active {
-                g.saturation = 0.0;
-                g.contrast = 0.0;
-            } else {
-                g.saturation = -100.0;
-                g.contrast = 26.0;
-            }
-        },
-    },
-];
-
-// ---- Image Grading + Effect Applier ----------------------------------------
+// ---- Image Grading -------------------------------------------------------------
 fn apply_grade(src: &ImageBuffer<Rgba<u8>, Vec<u8>>, g: &Grade) -> ImageBuffer<Rgba<u8>, Vec<u8>> {
     let (w, h) = src.dimensions();
     let mut out = vec![0u8; (w * h * 4) as usize];
@@ -400,20 +405,15 @@ fn apply_grade(src: &ImageBuffer<Rgba<u8>, Vec<u8>>, g: &Grade) -> ImageBuffer<R
     let dehaze_amt = g.dehaze / 100.0;
     let sat_mult = (1.0 + g.saturation / 100.0 + dehaze_amt * 0.15).max(0.0);
     let clarity_amt = (g.clarity + g.texture * 0.5) / 100.0;
-    let chrome_amt = (g.chrome / 100.0).clamp(0.0, 1.0);
-    let halftone_amt = (g.halftone / 100.0).clamp(0.0, 1.0);
-    let scan_amt = (g.scanlines / 100.0).clamp(0.0, 1.0);
-    let grain_amt = (g.grain / 100.0).clamp(0.0, 1.0);
     let vig_amt = g.vignette / 100.0;
 
-    let curve_on = (g.curve_lo - 0.25).abs() > 1e-4
-        || (g.curve_mid - 0.5).abs() > 1e-4
-        || (g.curve_hi - 0.75).abs() > 1e-4;
+    let curve_on = !g.curve.is_identity();
     let lut: Vec<f32> = if curve_on {
-        (0..256).map(|i| curve_eval(g, i as f32 / 255.0)).collect()
+        (0..256).map(|i| curve_eval(&g.curve, i as f32 / 255.0)).collect()
     } else {
         Vec::new()
     };
+    let hsl_on = g.hsl.iter().any(|b| b.iter().any(|v| v.abs() > 0.01));
 
     out.par_chunks_mut((w * 4) as usize)
         .enumerate()
@@ -468,17 +468,6 @@ fn apply_grade(src: &ImageBuffer<Rgba<u8>, Vec<u8>>, g: &Grade) -> ImageBuffer<R
                     b = lut_sample(&lut, b);
                 }
 
-                if chrome_amt > 0.001 {
-                    let s_curve = |c: f32| {
-                        let t = c.clamp(0.0, 1.0);
-                        let sm = t * t * (3.0 - 2.0 * t);
-                        t + (sm - t) * chrome_amt
-                    };
-                    r = s_curve(r);
-                    gr = s_curve(gr) * (1.0 + chrome_amt * 0.03);
-                    b = s_curve(b) * (1.0 + chrome_amt * 0.08);
-                }
-
                 let luma = 0.2126 * r + 0.7152 * gr + 0.0722 * b;
                 let sat_level = (r.max(gr).max(b) - r.min(gr).min(b)).clamp(0.0, 1.0);
                 let eff_sat = (sat_mult + (1.0 - sat_level) * vib_amt).max(0.0);
@@ -486,34 +475,32 @@ fn apply_grade(src: &ImageBuffer<Rgba<u8>, Vec<u8>>, g: &Grade) -> ImageBuffer<R
                 gr = luma + (gr - luma) * eff_sat;
                 b = luma + (b - luma) * eff_sat;
 
-                if halftone_amt > 0.01 {
-                    let cell = 4.0 + halftone_amt * 7.0;
-                    let gx = ((x as f32 % cell) / cell) - 0.5;
-                    let gy = ((y as f32 % cell) / cell) - 0.5;
-                    let dist = (gx * gx + gy * gy).sqrt() * 1.414;
-                    let dot_r = (0.2126 * r + 0.7152 * gr + 0.0722 * b).clamp(0.0, 1.0);
-                    let m = if dist < dot_r { 1.12 } else { 1.0 - halftone_amt * 0.6 };
-                    r *= m;
-                    gr *= m;
-                    b *= m;
-                }
-
-                if scan_amt > 0.01 && (y % 3 == 0) {
-                    let m = 1.0 - scan_amt * 0.42;
-                    r *= m;
-                    gr *= m;
-                    b *= m;
-                }
-
-                if grain_amt > 0.001 {
-                    let mut hv = (x as u32).wrapping_mul(374761393)
-                        ^ (y as u32).wrapping_mul(668265263);
-                    hv = (hv ^ (hv >> 13)).wrapping_mul(1274126177);
-                    let n = ((hv & 0xFFFF) as f32 / 32768.0) - 1.0;
-                    let g_add = n * grain_amt * 0.14;
-                    r += g_add;
-                    gr += g_add;
-                    b += g_add;
+                if hsl_on {
+                    let (hh, ss, vv) = rgb_to_hsv(r.clamp(0.0, 1.0), gr.clamp(0.0, 1.0), b.clamp(0.0, 1.0));
+                    if ss > 0.02 {
+                        let mut dh = 0.0;
+                        let mut ds = 0.0;
+                        let mut dl = 0.0;
+                        for i in 0..8 {
+                            let mut d = (hh - HSL_CENTERS[i]).abs();
+                            if d > 180.0 { d = 360.0 - d; }
+                            let t = 1.0 - d / HSL_HALF[i];
+                            if t > 0.0 {
+                                let wgt = t * t * (3.0 - 2.0 * t);
+                                dh += wgt * g.hsl[i][0];
+                                ds += wgt * g.hsl[i][1];
+                                dl += wgt * g.hsl[i][2];
+                            }
+                        }
+                        let sw = (ss * 2.5).clamp(0.0, 1.0);
+                        let nh = hh + dh / 100.0 * 30.0 * sw;
+                        let ns = (ss * (1.0 + ds / 100.0 * sw)).clamp(0.0, 1.0);
+                        let nv = (vv + dl / 100.0 * 0.25 * sw).clamp(0.0, 1.0);
+                        let (nr, ng, nb) = hsv_to_rgb(nh, ns, nv);
+                        r = nr;
+                        gr = ng;
+                        b = nb;
+                    }
                 }
 
                 if vig_amt.abs() > 0.001 {
@@ -562,7 +549,6 @@ struct EditorApp {
     full_res: Option<ImageBuffer<Rgba<u8>, Vec<u8>>>,
     orig_tex: Option<TextureHandle>,
     edit_tex: Option<TextureHandle>,
-    ambient_tex: Option<TextureHandle>,
     hist: ([u32; 64], [u32; 64], [u32; 64]),
 
     grade: Grade,
@@ -579,7 +565,6 @@ struct EditorApp {
     open_color: bool,
     open_curve: bool,
     open_detail: bool,
-    open_fx: bool,
     selected_hsl: usize,
     curve_sel: usize,
     status: String,
@@ -620,7 +605,6 @@ impl EditorApp {
             full_res: None,
             orig_tex: None,
             edit_tex: None,
-            ambient_tex: None,
             hist: ([0; 64], [0; 64], [0; 64]),
             grade: Grade::default(),
             last_sent: Grade::default(),
@@ -635,10 +619,9 @@ impl EditorApp {
             open_color: true,
             open_curve: true,
             open_detail: true,
-            open_fx: true,
             selected_hsl: usize::MAX,
-            curve_sel: 1,
-            status: "Drop photos here or press + below to import".into(),
+            curve_sel: usize::MAX,
+            status: String::new(),
             strip_scroll: 0.0,
             strip_suppressed: false,
             tx: tx_job,
@@ -698,6 +681,7 @@ impl EditorApp {
         if self.filmstrip.len() > before {
             let last = self.filmstrip.len() - 1;
             self.select_film(last, ctx);
+            // slide the strip away after importing; hover the bottom edge to bring it back
             self.strip_suppressed = true;
             self.strip_scroll = f32::MAX;
         }
@@ -710,6 +694,7 @@ impl EditorApp {
             self.crop = item.crop;
             self.crop_mode = false;
             self.before_mode = false;
+            self.curve_sel = usize::MAX;
             self.history.clear();
             self.redo_stack.clear();
 
@@ -722,17 +707,13 @@ impl EditorApp {
                 self.edit_tex = Some(ctx.load_texture("edit", cimg, TextureOptions::LINEAR));
                 self.hist = compute_histogram(&preview);
 
-                let amb = imageops::resize(&preview, 32, 20, imageops::FilterType::Triangle);
-                let amb_img = ColorImage::from_rgba_unmultiplied([32, 20], amb.as_raw());
-                self.ambient_tex = Some(ctx.load_texture("ambient", amb_img, TextureOptions::LINEAR));
-
                 let _ = self.tx.send(WorkerMsg::Load(dyn_img));
                 let _ = self.tx.send(WorkerMsg::Grade(self.grade));
                 self.last_sent = self.grade;
 
                 let (fw, fh) = full.dimensions();
                 self.full_res = Some(full);
-                self.status = format!("{}  ·  {} x {} px", item.name, fw, fh);
+                self.status = format!("{} x {} px", fw, fh);
             }
         }
     }
@@ -788,11 +769,12 @@ fn lr_slider(
     let mut changed = false;
     let row_h = ui.spacing().interact_size.y;
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), row_h), Sense::click_and_drag());
+    let hover_t = ui.ctx().animate_bool_with_time(resp.id.with("hv"), resp.hovered() || resp.dragged(), 0.09);
     let p = ui.painter();
 
     let wdt = rect.width();
-    let track_l = rect.left() + wdt * 0.273;
-    let track_r = rect.left() + wdt * 0.823;
+    let track_l = rect.left() + wdt * 0.30;
+    let track_r = rect.left() + wdt * 0.82;
 
     if resp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
@@ -814,7 +796,7 @@ fn lr_slider(
         }
     }
 
-    p.text(pos2(rect.left(), rect.center().y), Align2::LEFT_CENTER, label, sans(10.5), white(215));
+    p.text(pos2(rect.left(), rect.center().y), Align2::LEFT_CENTER, label, sans(11.0), white(225));
 
     let cy = rect.center().y;
     if track_r > track_l {
@@ -824,21 +806,21 @@ fn lr_slider(
         let x_zero = track_l + zt * (track_r - track_l);
 
         if let Some((c0, c1)) = grad {
-            grad_bar(p, Rect::from_min_max(pos2(track_l, cy - 1.5), pos2(track_r, cy + 1.5)), c0, c1);
+            grad_bar(p, Rect::from_min_max(pos2(track_l, cy - 1.4), pos2(track_r, cy + 1.4)), c0, c1);
         } else {
-            p.rect_filled(Rect::from_min_max(pos2(track_l, cy - 0.8), pos2(track_r, cy + 0.8)), 1.0_f32, white(40));
+            p.rect_filled(Rect::from_min_max(pos2(track_l, cy - 0.8), pos2(track_r, cy + 0.8)), 0.8_f32, white(70));
             p.rect_filled(
-                Rect::from_min_max(pos2(x_zero.min(x_val), cy - 0.9), pos2(x_zero.max(x_val), cy + 0.9)),
-                1.0_f32,
-                white(150),
+                Rect::from_min_max(pos2(x_zero.min(x_val), cy - 1.1), pos2(x_zero.max(x_val), cy + 1.1)),
+                1.1_f32,
+                white(225),
             );
         }
-        let r_thumb = if resp.hovered() || resp.dragged() { 5.6 } else { 5.0 };
-        p.circle(pos2(x_val, cy), r_thumb, rgba(60, 61, 65, 255), Stroke::new(1.3_f32, rgba(226, 228, 232, 255)));
+        let r_thumb = 5.2 + hover_t * 0.8;
+        p.circle(pos2(x_val, cy), r_thumb, rgba(46, 48, 52, 245), Stroke::new(1.5_f32, rgba(244, 244, 246, 255)));
     }
 
-    let val_col = if (*val - default).abs() > 0.005 { white(225) } else { white(150) };
-    p.text(pos2(rect.right(), cy), Align2::RIGHT_CENTER, fmt(*val), sans(10.0), val_col);
+    let val_col = if (*val - default).abs() > 0.005 { white(235) } else { white(155) };
+    p.text(pos2(rect.right(), cy), Align2::RIGHT_CENTER, fmt(*val), sans(10.5), val_col);
     changed
 }
 
@@ -848,10 +830,6 @@ impl eframe::App for EditorApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        if self.ambient_tex.is_none() {
-            self.ambient_tex = Some(default_ambient(ctx));
-        }
-
         let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());
         if !dropped.is_empty() {
             self.load_images(dropped, ctx);
@@ -876,27 +854,21 @@ impl eframe::App for EditorApp {
         egui::CentralPanel::default().frame(panel_frame).show(ctx, |ui| {
             let area = ui.max_rect();
             let (w, h) = (area.width(), area.height());
-            let s = (w / 1344.0).clamp(0.78, 1.15); // everything is laid out in reference pixels * s
+            let s = (w / 1344.0).clamp(0.78, 1.15);
             let rc = |x: f32, y: f32, ww: f32, hh: f32| Rect::from_min_size(area.min + vec2(x, y), vec2(ww, hh));
             let paint = ui.painter().clone();
             let hit = |ui: &mut egui::Ui, id: &str, rect: Rect| ui.interact(rect, egui::Id::new(id), Sense::click());
 
-            // ---- 1. Window shell + blurred backdrop ---------------------------------
+            // glass tint used by every floating surface (lets the real acrylic show through)
+            let glass_panel = rgba(28, 31, 36, 168);
+            let glass_bar = rgba(28, 31, 36, 186);
+
+            // ---- 1. Acrylic window shell -------------------------------------------
             let rad = 10.0;
             paint.rect_filled(area, rad, rgba(26, 30, 34, if self.glass { 38 } else { 238 }));
-            if let Some(amb) = self.ambient_tex.as_ref() {
-                egui::Image::new((amb.id(), area.size()))
-                    .corner_radius(rad)
-                    .tint(Color32::from_white_alpha(245))
-                    .paint_at(ui, area);
-            }
-            if self.active_idx.is_some() {
-                // wash the photo blur out to the pastel haze seen in the reference
-                paint.rect_filled(area, rad, rgba(232, 228, 238, 92));
-            }
-            paint.rect_stroke(area, rad, Stroke::new(1.0_f32, white(26)), StrokeKind::Inside);
+            paint.rect_stroke(area, rad, Stroke::new(1.0_f32, white(28)), StrokeKind::Inside);
 
-            let win_drag = ui.interact(rc(0.0, 0.0, w - 84.0, 70.0), egui::Id::new("win_drag"), Sense::click_and_drag());
+            let win_drag = ui.interact(rc(0.0, 0.0, w - 84.0, 76.0), egui::Id::new("win_drag"), Sense::click_and_drag());
             if win_drag.drag_started() {
                 ctx.send_viewport_cmd(ViewportCommand::StartDrag);
             }
@@ -906,17 +878,17 @@ impl eframe::App for EditorApp {
             if close_hit.hovered() { paint.rect_filled(close_r, 6.0, rgba(232, 17, 35, 210)); }
             {
                 let c = min_r.center();
-                paint.line_segment([c - vec2(5.0, 0.0), c + vec2(5.0, 0.0)], Stroke::new(1.2_f32, white(210)));
+                paint.line_segment([c - vec2(5.0, 0.0), c + vec2(5.0, 0.0)], Stroke::new(1.3_f32, white(210)));
                 let c = close_r.center();
-                let st = Stroke::new(1.3_f32, white(230));
+                let st = Stroke::new(1.4_f32, white(230));
                 paint.line_segment([c - vec2(4.5, 4.5), c + vec2(4.5, 4.5)], st);
                 paint.line_segment([c - vec2(4.5, -4.5), c + vec2(4.5, -4.5)], st);
             }
             if min_hit.clicked() { ctx.send_viewport_cmd(ViewportCommand::Minimized(true)); }
             if close_hit.clicked() { ctx.send_viewport_cmd(ViewportCommand::Close); }
 
-            // ---- 2. Layout (reference: panel 235x699 @ right 29/top 28, image left 70, gap 72) -----
-            let panel_w = (235.0 * s).clamp(200.0, 270.0);
+            // ---- 2. Layout --------------------------------------------------------------
+            let panel_w = (235.0 * s).clamp(210.0, 270.0);
             let panel_rect = Rect::from_min_size(
                 pos2(area.right() - 29.0 * s - panel_w, area.top() + 28.0),
                 vec2(panel_w, h - 56.0),
@@ -925,40 +897,38 @@ impl eframe::App for EditorApp {
             let stage_right = panel_rect.left() - 72.0 * s;
             let stage_w = (stage_right - stage_left).max(260.0);
 
-            // ---- 3. Inspector background ------------------------------------------------
-            paint.rect_filled(panel_rect, 10.0, rgba(50, 50, 54, 224));
-            paint.rect_stroke(panel_rect, 10.0, Stroke::new(1.0_f32, white(16)), StrokeKind::Inside);
+            // ---- 3. Inspector glass -------------------------------------------------------
+            paint.rect_filled(panel_rect, 12.0, glass_panel);
 
-            // ---- 4. Top capsule (reference: 577x42 at y=28, centred over the photo) --------
-            let bar_w = (stage_w * 0.615).clamp(480.0, 720.0).min(stage_w);
+            // ---- 4. Top bar (three clusters with real breathing room) --------------------
+            let bar_w = (stage_w * 0.88).clamp(700.0, 860.0).min(stage_w);
             let bar_rect = Rect::from_min_size(
                 pos2(stage_left + (stage_w - bar_w) * 0.5, area.top() + 28.0),
-                vec2(bar_w, 42.0),
+                vec2(bar_w, 46.0),
             );
-            let k = bar_w / 577.0;
-            let bx = |rel: f32| bar_rect.left() + rel * k;
-            paint.rect_filled(bar_rect, 10.0, rgba(52, 52, 56, 224));
-            paint.rect_stroke(bar_rect, 10.0, Stroke::new(1.0_f32, white(16)), StrokeKind::Inside);
+            paint.rect_filled(bar_rect, 12.0, glass_bar);
             let cy = bar_rect.center().y;
+            let pad = 14.0;
 
-            // folder + file info
-            let folder_r = Rect::from_center_size(pos2(bx(23.0), cy), vec2(26.0, 26.0));
+            // left cluster: folder + name / info
+            let folder_r = Rect::from_center_size(pos2(bar_rect.left() + pad + 15.0, cy), vec2(32.0, 32.0));
             let folder_hit = hit(ui, "open_btn", folder_r);
-            if folder_hit.hovered() {
-                paint.rect_filled(folder_r, 6.0, white(22));
-                ctx.set_cursor_icon(CursorIcon::PointingHand);
-            }
-            folder_icon(&paint, folder_r.center(), white(205));
+            let ft = hv(ctx, "folder", folder_hit.hovered());
+            if folder_hit.hovered() { ctx.set_cursor_icon(CursorIcon::PointingHand); }
+            paint.rect_filled(folder_r, 8.0, white(lerp_a(0, 26, ft)));
+            folder_icon(&paint, folder_r.center(), white(lerp_a(205, 250, ft)));
             if folder_hit.clicked() {
                 self.pick_and_load(ctx);
             }
 
+            let text_x = folder_r.right() + 10.0;
+            let text_w = 140.0;
             let fname_full = self
                 .active_idx
                 .and_then(|i| self.filmstrip.get(i))
                 .map(|f| f.name.clone())
-                .unwrap_or_else(|| "No_Image_Loaded".into());
-            let max_chars = (((bx(166.0) - bx(42.0)) / 6.0).max(8.0)) as usize;
+                .unwrap_or_else(|| "No photo".into());
+            let max_chars = (text_w / 6.4) as usize;
             let fname = if fname_full.chars().count() > max_chars {
                 format!("{}..", fname_full.chars().take(max_chars - 2).collect::<String>())
             } else {
@@ -967,84 +937,98 @@ impl eframe::App for EditorApp {
             let meta = self
                 .full_res
                 .as_ref()
-                .map(|im| format!("{} x {} px · sRGB · 8-bit", im.width(), im.height()))
-                .unwrap_or_else(|| "Drop an image or click the folder".into());
-            paint.text(pos2(bx(42.0), bar_rect.top() + 14.0), Align2::LEFT_CENTER, fname, semibold(11.0), white(240));
-            paint.text(pos2(bx(42.0), bar_rect.top() + 28.5), Align2::LEFT_CENTER, meta, sans(9.5), white(120));
+                .map(|im| format!("{} x {} px", im.width(), im.height()))
+                .unwrap_or_else(|| "Open or drop a photo".into());
+            paint.text(pos2(text_x, cy - 8.0), Align2::LEFT_CENTER, fname, semibold(12.0), white(245));
+            paint.text(pos2(text_x, cy + 8.5), Align2::LEFT_CENTER, meta, sans(10.0), white(125));
+            let left_end = text_x + text_w;
+
+            // right cluster: undo, redo, share, export (built from the right edge)
+            let exp_r = Rect::from_center_size(pos2(bar_rect.right() - pad - 32.0, cy), vec2(64.0, 30.0));
+            let share_r = Rect::from_center_size(pos2(exp_r.left() - 8.0 - 38.0, cy), vec2(76.0, 30.0));
+            let redo_r = Rect::from_center_size(pos2(share_r.left() - 10.0 - 15.0, cy), vec2(30.0, 30.0));
+            let undo_r = Rect::from_center_size(pos2(redo_r.left() - 2.0 - 15.0, cy), vec2(30.0, 30.0));
+
+            // middle cluster: crop, before/after, zoom (centred in the free space)
+            let mid_w = 56.0 + 14.0 + 108.0 + 14.0 + 44.0;
+            let mid_left = left_end + ((undo_r.left() - left_end) - mid_w) * 0.5;
+            let crop_r = Rect::from_min_size(pos2(mid_left, cy - 15.0), vec2(56.0, 30.0));
+            let ba_r = Rect::from_min_size(pos2(crop_r.right() + 14.0, cy - 15.0), vec2(108.0, 30.0));
+            let zoom_c = pos2(ba_r.right() + 14.0 + 22.0, cy);
 
             // crop
-            let crop_r = Rect::from_center_size(pos2(bx(194.0), cy), vec2(46.0, 22.0));
             let crop_hit = hit(ui, "crop_btn", crop_r);
+            let ct = hv(ctx, "crop", crop_hit.hovered());
             if crop_hit.hovered() { ctx.set_cursor_icon(CursorIcon::PointingHand); }
             paint.rect_filled(
                 crop_r,
-                6.0,
-                if self.crop_mode { rgba(82, 168, 255, 70) } else { white(if crop_hit.hovered() { 26 } else { 12 }) },
+                8.0,
+                if self.crop_mode { rgba(82, 168, 255, 80) } else { white(lerp_a(14, 30, ct)) },
             );
             if self.crop_mode {
-                paint.rect_stroke(crop_r, 6.0, Stroke::new(1.0_f32, ACCENT), StrokeKind::Inside);
+                paint.rect_stroke(crop_r, 8.0, Stroke::new(1.2_f32, ACCENT), StrokeKind::Inside);
             }
-            paint.text(crop_r.center(), Align2::CENTER_CENTER, "Crop", sans(10.5), white(235));
+            paint.text(crop_r.center(), Align2::CENTER_CENTER, "Crop", semibold(11.0), white(240));
             if crop_hit.clicked() {
                 self.crop_mode = !self.crop_mode;
             }
 
-            // before / after segmented control
-            let ba_r = Rect::from_center_size(pos2(bx(273.5), cy), vec2(90.0, 22.0));
-            paint.rect_filled(ba_r, 7.0, white(12));
+            // before / after
+            paint.rect_filled(ba_r, 8.0, white(14));
             let before_half = Rect::from_min_max(ba_r.min, pos2(ba_r.center().x, ba_r.max.y));
             let after_half = Rect::from_min_max(pos2(ba_r.center().x, ba_r.min.y), ba_r.max);
             let b_hit = hit(ui, "before_btn", before_half);
             let a_hit = hit(ui, "after_btn", after_half);
             if b_hit.hovered() || a_hit.hovered() { ctx.set_cursor_icon(CursorIcon::PointingHand); }
             let sel_half = if self.before_mode { before_half } else { after_half };
-            paint.rect_filled(sel_half.shrink2(vec2(1.5, 2.0)), 5.0, white(46));
-            paint.text(before_half.center(), Align2::CENTER_CENTER, "Before", semibold(10.5), if self.before_mode { white(250) } else { white(165) });
-            paint.text(after_half.center(), Align2::CENTER_CENTER, "After", semibold(10.5), if !self.before_mode { white(250) } else { white(165) });
+            paint.rect_filled(sel_half.shrink(2.5), 6.0, white(52));
+            paint.text(before_half.center(), Align2::CENTER_CENTER, "Before", semibold(11.0), if self.before_mode { white(255) } else { white(150) });
+            paint.text(after_half.center(), Align2::CENTER_CENTER, "After", semibold(11.0), if !self.before_mode { white(255) } else { white(150) });
             if b_hit.clicked() { self.before_mode = true; }
             if a_hit.clicked() { self.before_mode = false; }
 
-            // zoom (% of the original pixels currently shown)
-            paint.text(pos2(bx(340.0), cy), Align2::CENTER_CENTER, format!("{}%", self.view_pct.round() as i32), sans(10.5), white(175));
+            paint.text(zoom_c, Align2::CENTER_CENTER, format!("{}%", self.view_pct.round() as i32), sans(11.0), white(175));
 
             // undo / redo
-            let undo_r = Rect::from_center_size(pos2(bx(412.0), cy), vec2(22.0, 22.0));
-            let redo_r = Rect::from_center_size(pos2(bx(437.0), cy), vec2(22.0, 22.0));
             let u_hit = hit(ui, "undo_btn", undo_r);
             let r_hit = hit(ui, "redo_btn", redo_r);
-            if u_hit.hovered() { paint.rect_filled(undo_r, 5.0, white(20)); ctx.set_cursor_icon(CursorIcon::PointingHand); }
-            if r_hit.hovered() { paint.rect_filled(redo_r, 5.0, white(20)); ctx.set_cursor_icon(CursorIcon::PointingHand); }
-            curl_arrow(&paint, undo_r.center(), false, if self.history.is_empty() { white(80) } else { white(225) });
-            curl_arrow(&paint, redo_r.center(), true, if self.redo_stack.is_empty() { white(80) } else { white(225) });
+            let ut = hv(ctx, "undo", u_hit.hovered());
+            let rt = hv(ctx, "redo", r_hit.hovered());
+            if u_hit.hovered() || r_hit.hovered() { ctx.set_cursor_icon(CursorIcon::PointingHand); }
+            paint.rect_filled(undo_r, 8.0, white(lerp_a(0, 24, ut)));
+            paint.rect_filled(redo_r, 8.0, white(lerp_a(0, 24, rt)));
+            curl_arrow(&paint, undo_r.center(), false, if self.history.is_empty() { white(80) } else { white(230) });
+            curl_arrow(&paint, redo_r.center(), true, if self.redo_stack.is_empty() { white(80) } else { white(230) });
             if u_hit.clicked() { self.undo(); }
             if r_hit.clicked() { self.redo(); }
 
-            // share (copies the photo's path to the clipboard until real sharing exists)
-            let share_r = Rect::from_min_max(pos2(bx(456.0), cy - 11.0), pos2(bx(513.0), cy + 11.0));
+            // share (copies the photo's path for now)
             let sh_hit = hit(ui, "share_btn", share_r);
-            if sh_hit.hovered() { paint.rect_filled(share_r, 6.0, white(18)); ctx.set_cursor_icon(CursorIcon::PointingHand); }
-            share_icon(&paint, pos2(bx(468.0), cy), white(205));
-            paint.text(pos2(bx(481.0), cy), Align2::LEFT_CENTER, "Share", sans(10.5), white(225));
+            let st_ = hv(ctx, "share", sh_hit.hovered());
+            if sh_hit.hovered() { ctx.set_cursor_icon(CursorIcon::PointingHand); }
+            paint.rect_filled(share_r, 8.0, white(lerp_a(0, 24, st_)));
+            share_icon(&paint, pos2(share_r.left() + 17.0, cy), white(215));
+            paint.text(pos2(share_r.left() + 31.0, cy), Align2::LEFT_CENTER, "Share", semibold(11.0), white(235));
             if sh_hit.clicked() {
                 if let Some(item) = self.active_idx.and_then(|i| self.filmstrip.get(i)) {
                     ctx.copy_text(item.path.display().to_string());
-                    self.status = "Photo path copied to clipboard".into();
+                    self.status = "Photo path copied".into();
                 }
             }
 
             // export
-            let exp_r = Rect::from_min_max(pos2(bx(519.0), cy - 11.0), pos2(bx(566.0), cy + 11.0));
             let e_hit = hit(ui, "exp_btn", exp_r);
+            let et = hv(ctx, "export", e_hit.hovered());
             if e_hit.hovered() { ctx.set_cursor_icon(CursorIcon::PointingHand); }
-            paint.rect_filled(exp_r, 6.0, if e_hit.hovered() { white(52) } else { white(36) });
-            paint.text(exp_r.center(), Align2::CENTER_CENTER, "Export", semibold(10.5), white(245));
+            paint.rect_filled(exp_r, 8.0, white(lerp_a(38, 64, et)));
+            paint.text(exp_r.center(), Align2::CENTER_CENTER, "Export", semibold(11.0), white(250));
             if e_hit.clicked() {
                 self.export_image();
             }
 
-            // ---- 5. Inspector content -------------------------------------------------
-            let row_h = (20.7 * s).clamp(18.0, 22.0);
-            let mut p_ui = ui.new_child(egui::UiBuilder::new().max_rect(panel_rect.shrink2(vec2(13.0 * s, 12.0))));
+            // ---- 5. Inspector content ---------------------------------------------------
+            let row_h = (21.5 * s).clamp(19.0, 23.0);
+            let mut p_ui = ui.new_child(egui::UiBuilder::new().max_rect(panel_rect.shrink2(vec2(14.0 * s, 12.0))));
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
@@ -1081,9 +1065,9 @@ impl eframe::App for EditorApp {
                             fill_under(&hp, &pts, hr.bottom(), col);
                             hp.add(Shape::line(pts, Stroke::new(1.0_f32, line)));
                         };
-                        draw_channel(&self.hist.0, rgba(235, 85, 85, 70), rgba(235, 85, 85, 160));
-                        draw_channel(&self.hist.1, rgba(85, 220, 120, 70), rgba(85, 220, 120, 160));
-                        draw_channel(&self.hist.2, rgba(85, 155, 255, 80), rgba(85, 155, 255, 170));
+                        draw_channel(&self.hist.0, rgba(235, 85, 85, 95), rgba(235, 95, 85, 210));
+                        draw_channel(&self.hist.1, rgba(85, 220, 120, 95), rgba(95, 225, 125, 210));
+                        draw_channel(&self.hist.2, rgba(85, 155, 255, 105), rgba(95, 165, 255, 220));
                     }
 
                     let sec_hdr = |ui: &mut egui::Ui, title: &str, open: &mut bool| {
@@ -1092,16 +1076,20 @@ impl eframe::App for EditorApp {
                         if s_resp.clicked() { *open = !*open; }
                         let p = ui.painter();
                         let c = pos2(sr.left() + 4.0, sr.center().y);
-                        let col = white(215);
+                        let col = white(220);
                         let tri = if *open {
-                            vec![pos2(c.x - 3.5, c.y - 2.0), pos2(c.x + 3.5, c.y - 2.0), pos2(c.x, c.y + 3.0)]
+                            vec![pos2(c.x - 4.0, c.y - 2.4), pos2(c.x + 4.0, c.y - 2.4), pos2(c.x, c.y + 3.2)]
                         } else {
-                            vec![pos2(c.x - 2.0, c.y - 3.5), pos2(c.x - 2.0, c.y + 3.5), pos2(c.x + 3.0, c.y)]
+                            vec![pos2(c.x - 2.4, c.y - 4.0), pos2(c.x - 2.4, c.y + 4.0), pos2(c.x + 3.2, c.y)]
                         };
                         p.add(Shape::convex_polygon(tri, col, Stroke::NONE));
-                        p.text(pos2(sr.left() + 12.0, sr.center().y), Align2::LEFT_CENTER, title.to_uppercase(), semibold(10.0), white(235));
+                        let up = title.to_uppercase();
+                        let tpos = pos2(sr.left() + 13.0, sr.center().y);
+                        p.text(tpos, Align2::LEFT_CENTER, &up, semibold(10.5), white(245));
+                        if !HAS_SEMI.load(Ordering::Relaxed) {
+                            p.text(tpos + vec2(0.45, 0.0), Align2::LEFT_CENTER, &up, semibold(10.5), white(245));
+                        }
                     };
-                    // full-width section divider
                     let divider = |ui: &mut egui::Ui, before: f32| {
                         ui.add_space(before);
                         let (dr, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
@@ -1109,7 +1097,7 @@ impl eframe::App for EditorApp {
                             paint.rect_filled(
                                 Rect::from_min_max(pos2(panel_rect.left() + 1.0, dr.top()), pos2(panel_rect.right() - 1.0, dr.bottom())),
                                 0.0,
-                                white(22),
+                                white(24),
                             );
                         }
                         ui.add_space(6.0 * s);
@@ -1130,48 +1118,54 @@ impl eframe::App for EditorApp {
                         lr_slider(ui, "Blacks", &mut self.grade.blacks, -100.0, 100.0, 0.0, f0, &mut self.history, snap_g, snap_c, None);
                     }
 
-                    // ---- COLOR
+                    // ---- COLOR (+ working HSL)
                     divider(ui, 9.0 * s);
                     sec_hdr(ui, "Color", &mut self.open_color);
                     if self.open_color {
                         lr_slider(ui, "Temp", &mut self.grade.temp, -100.0, 100.0, 0.0, fkelvin, &mut self.history, snap_g, snap_c,
-                            Some((rgba(78, 128, 214, 255), rgba(214, 198, 92, 255))));
+                            Some((rgba(62, 112, 226, 255), rgba(224, 204, 72, 255))));
                         lr_slider(ui, "Tint", &mut self.grade.tint, -100.0, 100.0, 0.0, f0, &mut self.history, snap_g, snap_c,
-                            Some((rgba(150, 90, 200, 255), rgba(120, 190, 90, 255))));
+                            Some((rgba(104, 196, 96, 255), rgba(214, 84, 196, 255))));
                         lr_slider(ui, "Vibrance", &mut self.grade.vibrance, -100.0, 100.0, 0.0, f0, &mut self.history, snap_g, snap_c,
                             Some((rgba(112, 120, 138, 255), rgba(232, 140, 70, 255))));
                         lr_slider(ui, "Saturation", &mut self.grade.saturation, -100.0, 100.0, 0.0, f0, &mut self.history, snap_g, snap_c,
                             Some((rgba(120, 120, 126, 255), rgba(226, 112, 80, 255))));
 
-                        let swatches = [
-                            Color32::from_rgb(235, 64, 52),
-                            Color32::from_rgb(242, 130, 48),
-                            Color32::from_rgb(245, 204, 52),
-                            Color32::from_rgb(76, 204, 102),
-                            Color32::from_rgb(56, 198, 224),
-                            Color32::from_rgb(68, 128, 245),
-                            Color32::from_rgb(156, 88, 242),
-                            Color32::from_rgb(235, 76, 168),
-                        ];
                         let wfull = ui.available_width();
-                        let (hr2, hresp) = ui.allocate_exact_size(vec2(wfull, row_h), Sense::click());
+                        let (hr2, hresp) = ui.allocate_exact_size(vec2(wfull, row_h + 2.0), Sense::click());
                         let k2 = wfull / 209.0;
-                        ui.painter().text(pos2(hr2.left(), hr2.center().y), Align2::LEFT_CENTER, "HSL", sans(10.5), white(215));
-                        for (idx, &col) in swatches.iter().enumerate() {
+                        ui.painter().text(pos2(hr2.left(), hr2.center().y), Align2::LEFT_CENTER, "HSL", sans(11.0), white(225));
+                        for (idx, &col) in HSL_COLORS.iter().enumerate() {
                             let c = pos2(hr2.left() + (62.0 + 20.1 * idx as f32) * k2, hr2.center().y);
                             if hresp.clicked() {
                                 if let Some(pp) = hresp.interact_pointer_pos() {
-                                    if (pp - c).length() < 10.0 { self.selected_hsl = idx; }
+                                    if (pp - c).length() < 10.0 {
+                                        self.selected_hsl = if self.selected_hsl == idx { usize::MAX } else { idx };
+                                    }
                                 }
                             }
-                            ui.painter().circle_filled(c, 5.8, col);
+                            let adjusted = self.grade.hsl[idx].iter().any(|v| v.abs() > 0.01);
+                            ui.painter().circle_filled(c, 6.0, col);
                             if self.selected_hsl == idx {
-                                ui.painter().circle_stroke(c, 7.4, Stroke::new(1.3_f32, Color32::WHITE));
+                                ui.painter().circle_stroke(c, 8.0, Stroke::new(1.5_f32, Color32::WHITE));
+                            } else if adjusted {
+                                ui.painter().circle_stroke(c, 7.6, Stroke::new(1.0_f32, white(110)));
                             }
+                        }
+                        if self.selected_hsl < 8 {
+                            let sel = self.selected_hsl;
+                            let col = HSL_COLORS[sel];
+                            ui.add_space(2.0);
+                            lr_slider(ui, "Hue", &mut self.grade.hsl[sel][0], -100.0, 100.0, 0.0, f0, &mut self.history, snap_g, snap_c,
+                                Some((mix(col, Color32::from_rgb(60, 60, 200), 0.45), mix(col, Color32::from_rgb(230, 200, 60), 0.45))));
+                            lr_slider(ui, "Sat", &mut self.grade.hsl[sel][1], -100.0, 100.0, 0.0, f0, &mut self.history, snap_g, snap_c,
+                                Some((rgba(120, 120, 126, 255), col)));
+                            lr_slider(ui, "Lum", &mut self.grade.hsl[sel][2], -100.0, 100.0, 0.0, f0, &mut self.history, snap_g, snap_c,
+                                Some((mix(col, Color32::BLACK, 0.7), mix(col, Color32::WHITE, 0.7))));
                         }
                     }
 
-                    // ---- TONE CURVE
+                    // ---- TONE CURVE (click to add a point, drag to move, double-click a point to remove it)
                     divider(ui, 9.0 * s);
                     sec_hdr(ui, "Tone Curve", &mut self.open_curve);
                     if self.open_curve {
@@ -1182,7 +1176,7 @@ impl eframe::App for EditorApp {
                         let cr = Rect::from_center_size(row_r.center(), vec2(side, side));
                         let cp = ui.painter().clone();
 
-                        // histogram silhouette behind the curve
+                        cp.rect_filled(cr, 3.0, rgba(0, 0, 0, 56));
                         if self.active_idx.is_some() {
                             let mut sil = Vec::with_capacity(64);
                             for i in 0..64 {
@@ -1191,68 +1185,85 @@ impl eframe::App for EditorApp {
                                 let y = cr.bottom() - (v / max_c).sqrt() * cr.height() * 0.8;
                                 sil.push(pos2(x, y));
                             }
-                            fill_under(&cp, &sil, cr.bottom(), white(14));
+                            fill_under(&cp, &sil, cr.bottom(), white(16));
                         }
                         for q in 1..4 {
                             let f = q as f32 / 4.0;
                             let gx = cr.left() + cr.width() * f;
                             let gy = cr.top() + cr.height() * f;
-                            cp.line_segment([pos2(gx, cr.top()), pos2(gx, cr.bottom())], Stroke::new(0.6_f32, white(20)));
-                            cp.line_segment([pos2(cr.left(), gy), pos2(cr.right(), gy)], Stroke::new(0.6_f32, white(20)));
+                            cp.line_segment([pos2(gx, cr.top()), pos2(gx, cr.bottom())], Stroke::new(0.6_f32, white(22)));
+                            cp.line_segment([pos2(cr.left(), gy), pos2(cr.right(), gy)], Stroke::new(0.6_f32, white(22)));
                         }
-                        cp.rect_stroke(cr, 2.0, Stroke::new(0.8_f32, white(30)), StrokeKind::Inside);
+                        cp.line_segment([pos2(cr.left(), cr.bottom()), pos2(cr.right(), cr.top())], Stroke::new(0.8_f32, white(34)));
+                        cp.rect_stroke(cr, 3.0, Stroke::new(0.8_f32, white(34)), StrokeKind::Inside);
 
-                        let ctrl_x = [0.25_f32, 0.5, 0.75];
+                        let to_scr = |p: (f32, f32)| pos2(cr.left() + p.0 * cr.width(), cr.bottom() - p.1 * cr.height());
+                        let nearest = |pp: Pos2, c: &Curve| -> Option<usize> {
+                            let mut best = None;
+                            let mut bd = 12.0;
+                            for i in 0..c.n {
+                                let d = (to_scr(c.pts[i]) - pp).length();
+                                if d < bd { bd = d; best = Some(i); }
+                            }
+                            best
+                        };
+                        let pos = c_resp.interact_pointer_pos();
+                        if c_resp.hovered() { ui.ctx().set_cursor_icon(CursorIcon::Crosshair); }
+
                         if c_resp.double_clicked() {
-                            self.history.push((self.grade, self.crop));
-                            self.grade.curve_lo = 0.25;
-                            self.grade.curve_mid = 0.5;
-                            self.grade.curve_hi = 0.75;
-                        } else {
-                            if c_resp.drag_started() {
-                                self.history.push((self.grade, self.crop));
-                            }
-                            if c_resp.drag_started() || c_resp.clicked() {
-                                if let Some(pos) = c_resp.interact_pointer_pos() {
-                                    let nx = ((pos.x - cr.left()) / cr.width().max(1.0)).clamp(0.0, 1.0);
-                                    let mut best = 0;
-                                    let mut bd = f32::MAX;
-                                    for (i, &cx) in ctrl_x.iter().enumerate() {
-                                        let d = (nx - cx).abs();
-                                        if d < bd { bd = d; best = i; }
+                            if let Some(pp) = pos {
+                                if let Some(i) = nearest(pp, &self.grade.curve) {
+                                    if i > 0 && i + 1 < self.grade.curve.n {
+                                        self.history.push((self.grade, self.crop));
+                                        self.grade.curve.remove(i);
+                                        self.curve_sel = usize::MAX;
                                     }
-                                    self.curve_sel = best;
                                 }
                             }
-                            if c_resp.dragged() || c_resp.clicked() {
-                                if let Some(pos) = c_resp.interact_pointer_pos() {
-                                    let ny = (1.0 - ((pos.y - cr.top()) / cr.height().max(1.0)).clamp(0.0, 1.0)).clamp(0.02, 0.98);
-                                    match self.curve_sel {
-                                        0 => self.grade.curve_lo = ny,
-                                        1 => self.grade.curve_mid = ny,
-                                        _ => self.grade.curve_hi = ny,
+                        } else {
+                            if c_resp.drag_started() || c_resp.clicked() {
+                                if let Some(pp) = pos {
+                                    match nearest(pp, &self.grade.curve) {
+                                        Some(i) => {
+                                            self.curve_sel = i;
+                                            if c_resp.drag_started() {
+                                                self.history.push((self.grade, self.crop));
+                                            }
+                                        }
+                                        None => {
+                                            if self.grade.curve.n < MAX_PTS {
+                                                self.history.push((self.grade, self.crop));
+                                                let nx = ((pp.x - cr.left()) / cr.width().max(1.0)).clamp(0.03, 0.97);
+                                                let ny = (1.0 - (pp.y - cr.top()) / cr.height().max(1.0)).clamp(0.0, 1.0);
+                                                self.curve_sel = self.grade.curve.insert(nx, ny);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if c_resp.dragged() {
+                                if let Some(pp) = pos {
+                                    if self.curve_sel < self.grade.curve.n {
+                                        let nx = (pp.x - cr.left()) / cr.width().max(1.0);
+                                        let ny = 1.0 - (pp.y - cr.top()) / cr.height().max(1.0);
+                                        let sel = self.curve_sel;
+                                        self.grade.curve.move_pt(sel, nx, ny);
                                     }
                                 }
                             }
                         }
 
-                        let mut curve_pts = Vec::with_capacity(49);
-                        for i in 0..=48 {
-                            let xn = i as f32 / 48.0;
-                            let yn = curve_eval(&self.grade, xn).clamp(0.0, 1.0);
+                        let mut curve_pts = Vec::with_capacity(65);
+                        for i in 0..=64 {
+                            let xn = i as f32 / 64.0;
+                            let yn = curve_eval(&self.grade.curve, xn).clamp(0.0, 1.0);
                             curve_pts.push(pos2(cr.left() + xn * cr.width(), cr.bottom() - yn * cr.height()));
                         }
-                        cp.add(Shape::line(curve_pts, Stroke::new(1.3_f32, white(245))));
-                        let pts5 = [
-                            (0.0_f32, 0.0_f32),
-                            (0.25, self.grade.curve_lo),
-                            (0.5, self.grade.curve_mid),
-                            (0.75, self.grade.curve_hi),
-                            (1.0, 1.0),
-                        ];
-                        for (px, py) in pts5 {
-                            let c = pos2(cr.left() + px * cr.width(), cr.bottom() - py * cr.height());
-                            cp.circle(c, 3.4, rgba(62, 63, 67, 255), Stroke::new(1.2_f32, rgba(232, 234, 238, 255)));
+                        cp.add(Shape::line(curve_pts, Stroke::new(1.7_f32, white(250))));
+                        for i in 0..self.grade.curve.n {
+                            let c = to_scr(self.grade.curve.pts[i]);
+                            let fill = if self.curve_sel == i { rgba(244, 244, 246, 255) } else { rgba(46, 48, 52, 245) };
+                            cp.circle(c, 4.2, fill, Stroke::new(1.5_f32, rgba(244, 244, 246, 255)));
                         }
                     }
 
@@ -1265,49 +1276,12 @@ impl eframe::App for EditorApp {
                         lr_slider(ui, "Dehaze", &mut self.grade.dehaze, -100.0, 100.0, 0.0, f0, &mut self.history, snap_g, snap_c, None);
                         lr_slider(ui, "Vignette", &mut self.grade.vignette, -100.0, 100.0, 0.0, f0, &mut self.history, snap_g, snap_c, None);
                     }
-
-                    // ---- EFFECTS (below the fold; scroll the panel to reach it)
-                    divider(ui, 9.0 * s);
-                    sec_hdr(ui, "Effects", &mut self.open_fx);
-                    if self.open_fx {
-                        ui.add_space(2.0);
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = vec2(5.0, 5.0);
-                            for card in EFFECTS_STRIP {
-                                let active = (card.is_active)(&self.grade);
-                                let wch = card.name.len() as f32 * 6.0 + 26.0;
-                                let (chip, resp) = ui.allocate_exact_size(vec2(wch, 22.0), Sense::click());
-                                if resp.hovered() { ui.ctx().set_cursor_icon(CursorIcon::PointingHand); }
-                                let bg = if active { rgba(82, 168, 255, 70) } else if resp.hovered() { white(24) } else { white(12) };
-                                let pc = ui.painter();
-                                pc.rect_filled(chip, 11.0, bg);
-                                pc.rect_stroke(chip, 11.0, Stroke::new(1.0_f32, if active { ACCENT } else { white(30) }), StrokeKind::Inside);
-                                pc.circle_filled(pos2(chip.left() + 10.0, chip.center().y), 3.0, card.swatch);
-                                pc.text(
-                                    pos2(chip.left() + 18.0, chip.center().y),
-                                    Align2::LEFT_CENTER,
-                                    card.name,
-                                    sans(10.0),
-                                    if active { Color32::WHITE } else { white(200) },
-                                );
-                                if resp.clicked() {
-                                    self.push_undo();
-                                    (card.toggle)(&mut self.grade);
-                                }
-                            }
-                        });
-                        ui.add_space(4.0);
-                        lr_slider(ui, "Film Grain", &mut self.grade.grain, 0.0, 100.0, 0.0, fpct, &mut self.history, snap_g, snap_c, None);
-                        lr_slider(ui, "Halftone", &mut self.grade.halftone, 0.0, 100.0, 0.0, fpct, &mut self.history, snap_g, snap_c, None);
-                        lr_slider(ui, "Scanlines", &mut self.grade.scanlines, 0.0, 100.0, 0.0, fpct, &mut self.history, snap_g, snap_c, None);
-                        lr_slider(ui, "Y2K Chrome", &mut self.grade.chrome, 0.0, 100.0, 0.0, fpct, &mut self.history, snap_g, snap_c, None);
-                    }
                     ui.add_space(10.0);
                 });
 
-            // ---- 6. Photo stage (reference: top = bar+28, bottom = window-76) ---------------
+            // ---- 6. Photo stage -----------------------------------------------------------
             let stage_rect = Rect::from_min_max(
-                pos2(stage_left, bar_rect.bottom() + 28.0),
+                pos2(stage_left, bar_rect.bottom() + 26.0),
                 pos2(stage_right, area.bottom() - 76.0),
             );
 
@@ -1315,6 +1289,7 @@ impl eframe::App for EditorApp {
             st_ui.set_clip_rect(stage_rect.expand(2.0).intersect(st_ui.clip_rect()));
             let sp = st_ui.painter().clone();
 
+            let mut want_pick = false;
             let full_w = self.full_res.as_ref().map(|f| f.width() as f32).unwrap_or(1.0);
             let tex_opt = if self.before_mode { self.orig_tex.as_ref() } else { self.edit_tex.as_ref() };
             if let Some(tex) = tex_opt {
@@ -1333,7 +1308,7 @@ impl eframe::App for EditorApp {
                 }
 
                 for q in 1..=4 {
-                    sp.rect_filled(img_r.expand(q as f32 * 3.0), 12.0 + q as f32 * 3.0, rgba(0, 0, 0, 6));
+                    sp.rect_filled(img_r.expand(q as f32 * 3.0), 12.0 + q as f32 * 3.0, rgba(0, 0, 0, 7));
                 }
                 egui::Image::new((tex.id(), disp))
                     .corner_radius(12.0)
@@ -1383,18 +1358,31 @@ impl eframe::App for EditorApp {
                     }
                 }
             } else {
+                // empty state: one big 16:9 "photo" tile with a plus
                 self.view_pct = 100.0;
-                let drop_r = Rect::from_center_size(stage_rect.center(), vec2(360.0, 120.0));
-                paint.rect_filled(drop_r, 14.0, rgba(52, 52, 56, 190));
-                paint.rect_stroke(drop_r, 14.0, Stroke::new(1.0_f32, white(24)), StrokeKind::Inside);
-                paint.text(drop_r.center() - vec2(0.0, 10.0), Align2::CENTER_CENTER, "Drop photos here or press + below", semibold(13.0), white(225));
-                paint.text(drop_r.center() + vec2(0.0, 14.0), Align2::CENTER_CENTER, "PNG · JPG · WEBP · BMP", sans(10.5), white(125));
+                let tw = (stage_rect.width() * 0.5)
+                    .clamp(260.0, 560.0)
+                    .min(stage_rect.height() * 16.0 / 9.0 * 0.9);
+                let tile = Rect::from_center_size(stage_rect.center(), vec2(tw, tw * 9.0 / 16.0));
+                let th = hit(ui, "empty_tile", tile);
+                let tt = hv(ctx, "tile", th.hovered());
+                if th.hovered() { ctx.set_cursor_icon(CursorIcon::PointingHand); }
+                paint.rect_filled(tile, 14.0, rgba(28, 31, 36, lerp_a(110, 150, tt)));
+                paint.rect_stroke(tile, 14.0, Stroke::new(1.5_f32, white(lerp_a(44, 96, tt))), StrokeKind::Inside);
+                let c = tile.center();
+                let st = Stroke::new(2.6_f32, white(lerp_a(175, 250, tt)));
+                paint.line_segment([c - vec2(16.0, 0.0), c + vec2(16.0, 0.0)], st);
+                paint.line_segment([c - vec2(0.0, 16.0), c + vec2(0.0, 16.0)], st);
+                if th.clicked() { want_pick = true; }
+            }
+            if want_pick {
+                self.pick_and_load(ctx);
             }
 
-            // ---- 7. Auto-hiding filmstrip (reference: 607x70, bottom margin 29, overlaps photo) ----
+            // ---- 7. Auto-hiding filmstrip with + import button ------------------------------
             let n = self.filmstrip.len();
             let strip_h = 70.0;
-            let plus_sz = 38.0;
+            let plus_sz = 40.0;
             let cell_pitch = 73.0;
             let content_w = n as f32 * cell_pitch;
             let strip_w = (stage_w * 0.647).clamp(340.0, 760.0).min(stage_w);
@@ -1410,7 +1398,7 @@ impl eframe::App for EditorApp {
                 self.strip_suppressed = false;
             }
             let want = n == 0 || (in_zone && !self.strip_suppressed);
-            let t_raw = ctx.animate_bool_with_time(egui::Id::new("strip_vis"), want, 0.28);
+            let t_raw = ctx.animate_bool_with_time(egui::Id::new("strip_vis"), want, 0.22);
             let t = t_raw * t_raw * (3.0 - 2.0 * t_raw);
 
             if n > 0 && t < 0.98 {
@@ -1427,10 +1415,8 @@ impl eframe::App for EditorApp {
                 let sr = strip_final.translate(vec2(0.0, slide));
                 let interactive = t > 0.7;
 
-                paint.rect_filled(sr, 14.0, rgba(52, 52, 56, 218).gamma_multiply(t));
-                paint.rect_stroke(sr, 14.0, Stroke::new(1.0_f32, white(22).gamma_multiply(t)), StrokeKind::Inside);
+                paint.rect_filled(sr, 14.0, glass_bar.gamma_multiply(t));
 
-                // + button (right side)
                 let plus_r = Rect::from_center_size(pos2(sr.right() - 12.0 - plus_sz * 0.5, sr.top() + 34.0), vec2(plus_sz, plus_sz));
                 let divider_x = plus_r.left() - 9.0;
                 paint.line_segment(
@@ -1438,22 +1424,21 @@ impl eframe::App for EditorApp {
                     Stroke::new(1.0_f32, white(28).gamma_multiply(t)),
                 );
                 let mut plus_clicked = false;
-                let mut plus_hover = false;
+                let mut pt = 0.0;
                 if interactive {
                     let ph = hit(ui, "strip_plus", plus_r);
-                    plus_hover = ph.hovered();
-                    if plus_hover { ctx.set_cursor_icon(CursorIcon::PointingHand); }
+                    pt = hv(ctx, "strip_plus", ph.hovered());
+                    if ph.hovered() { ctx.set_cursor_icon(CursorIcon::PointingHand); }
                     plus_clicked = ph.clicked();
                 }
-                paint.rect_filled(plus_r, 10.0, white(if plus_hover { 34 } else { 16 }).gamma_multiply(t));
+                paint.rect_filled(plus_r, 10.0, white(lerp_a(18, 40, pt)).gamma_multiply(t));
                 {
                     let c = plus_r.center();
-                    let st = Stroke::new(1.6_f32, white(235).gamma_multiply(t));
-                    paint.line_segment([c - vec2(6.5, 0.0), c + vec2(6.5, 0.0)], st);
-                    paint.line_segment([c - vec2(0.0, 6.5), c + vec2(0.0, 6.5)], st);
+                    let st = Stroke::new(2.0_f32, white(240).gamma_multiply(t));
+                    paint.line_segment([c - vec2(7.0, 0.0), c + vec2(7.0, 0.0)], st);
+                    paint.line_segment([c - vec2(0.0, 7.0), c + vec2(0.0, 7.0)], st);
                 }
 
-                // thumbnails (manual horizontal scroll, clipped to the inner area)
                 let inner = Rect::from_min_max(pos2(sr.left() + 12.0, sr.top()), pos2(divider_x - 9.0, sr.bottom()));
                 let max_scroll = (content_w - inner.width()).max(0.0);
                 if interactive && pointer.map_or(false, |p| sr.contains(p)) {
@@ -1465,16 +1450,6 @@ impl eframe::App for EditorApp {
                 let mut st = ui.new_child(egui::UiBuilder::new().max_rect(inner));
                 st.set_clip_rect(inner.intersect(st.clip_rect()));
                 let tp = st.painter().clone();
-
-                if n == 0 {
-                    tp.text(
-                        pos2(inner.center().x, sr.top() + 34.0),
-                        Align2::CENTER_CENTER,
-                        "Drop photos or press +",
-                        sans(11.0),
-                        white(150).gamma_multiply(t),
-                    );
-                }
 
                 let mut clicked: Option<usize> = None;
                 for i in 0..n {
@@ -1500,12 +1475,12 @@ impl eframe::App for EditorApp {
                         tp.rect_stroke(
                             draw_r.expand(1.5),
                             7.0,
-                            Stroke::new(1.3_f32, Color32::WHITE.gamma_multiply(t)),
+                            Stroke::new(1.5_f32, Color32::WHITE.gamma_multiply(t)),
                             StrokeKind::Outside,
                         );
                         for q in 0..5 {
                             let c = pos2(draw_r.center().x + (q as f32 - 2.0) * 7.0, sr.top() + 63.0);
-                            let col = if (q as u8) < stars { white(215) } else { white(60) };
+                            let col = if (q as u8) < stars { white(220) } else { white(60) };
                             star(&tp, c, 2.8, col.gamma_multiply(t));
                         }
                     }
@@ -1587,7 +1562,7 @@ fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: ViewportBuilder::default()
             .with_inner_size([1344.0, 756.0])
-            .with_min_inner_size([960.0, 600.0])
+            .with_min_inner_size([1120.0, 640.0])
             .with_decorations(false)
             .with_transparent(true),
         ..Default::default()
