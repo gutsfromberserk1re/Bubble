@@ -37,7 +37,7 @@ pub fn failed() -> bool {
 }
 
 /// Applies `effect` to tightly packed RGBA8. `None` if there is no usable GPU or the image is too big for it.
-pub fn run(rgba: &[u8], w: u32, h: u32, effect: u32) -> Option<Vec<u8>> {
+pub fn run(rgba: &[u8], w: u32, h: u32, effect: u32, strength: u32) -> Option<Vec<u8>> {
     let gpu = GPU.get_or_init(init).as_ref()?;
     let size = rgba.len() as u64;
     let limits = gpu.device.limits();
@@ -46,7 +46,7 @@ pub fn run(rgba: &[u8], w: u32, h: u32, effect: u32) -> Option<Vec<u8>> {
     }
     let dev = &gpu.device;
     let mut params = Vec::with_capacity(16);
-    for v in [w, h, effect, 0] {
+    for v in [w, h, effect, strength] {
         params.extend_from_slice(&v.to_le_bytes());
     }
     let init_buf = |contents: &[u8], usage| dev.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents, usage });

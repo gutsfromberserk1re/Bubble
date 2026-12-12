@@ -410,6 +410,7 @@ struct Grade {
     dehaze: f32,
     vignette: f32,
     effect: u8, // index into EFFECTS
+    strength: u8, // 0 soft, 1 medium, 2 heavy
     wheels: [[f32; 2]; 3], // shadows, midtones, highlights: hue degrees, strength 0..100
 }
 
@@ -433,6 +434,7 @@ impl Default for Grade {
             dehaze: 0.0,
             vignette: 0.0,
             effect: 0,
+            strength: 1,
             wheels: [[0.0; 2]; 3],
         }
     }
@@ -470,11 +472,12 @@ const EFFECTS: [&str; 29] = [
 const PIXEL_SORT: u8 = 20;
 
 /// Sorts each row's mid-tone runs by brightness. A real sort is far quicker on the CPU than in a shader.
-fn pixel_sort(rgba: &mut [u8], w: u32) {
+fn pixel_sort(rgba: &mut [u8], w: u32, strength: u8) {
+    let (lo, hi) = [(90, 190), (60, 225), (25, 250)][strength.min(2) as usize];
     let luma = |p: &[u8; 4]| (p[0] as u32 * 54 + p[1] as u32 * 183 + p[2] as u32 * 19) >> 8;
     rgba.par_chunks_mut(w as usize * 4).for_each(|row| {
         let mut px: Vec<[u8; 4]> = row.chunks_exact(4).map(|c| [c[0], c[1], c[2], c[3]]).collect();
-        let inside = |p: &[u8; 4]| p[3] > 8 && (60..225).contains(&luma(p));
+        let inside = |p: &[u8; 4]| p[3] > 8 && (lo..hi).contains(&luma(p));
         for run in px.chunk_by_mut(|a, b| inside(a) == inside(b)) {
             if inside(&run[0]) {
                 run.sort_unstable_by_key(|p| luma(p));
@@ -634,10 +637,10 @@ fn apply_grade(src: &ImageBuffer<Rgba<u8>, Vec<u8>>, g: &Grade) -> ImageBuffer<R
         });
 
     if g.effect == PIXEL_SORT {
-        pixel_sort(&mut out, w);
+        pixel_sort(&mut out, w, g.strength);
     } else if g.effect != 0 {
         // a driver panic must not take the preview thread down with it
-        let fx = std::panic::catch_unwind(|| gpu::run(&out, w, h, g.effect as u32)).ok().flatten();
+        let fx = std::panic::catch_unwind(|| gpu::run(&out, w, h, g.effect as u32, g.strength as u32)).ok().flatten();
         if let Some(px) = fx {
             out = px;
         }
@@ -749,9 +752,11 @@ struct EditorApp {
     glass: bool,
     wake: Arc<std::sync::OnceLock<egui::Context>>,
     thumbs: Vec<Option<TextureHandle>>,
-    thumb_asked: [bool; EFFECTS.len()],
-    thumb_tx: Sender<u8>,
-    thumb_rx: Receiver<(u8, ImageBuffer<Rgba<u8>, Vec<u8>>)>,
+    thumb_asked: [bool; EFFECTS.len() * 3],
+    fx_sub: Option<u8>,   // effect whose variants are showing
+    fx_sub_shown: u8,     // kept while the substrip fades out
+    thumb_tx: Sender<(u8, u8)>,
+    thumb_rx: Receiver<(usize, ImageBuffer<Rgba<u8>, Vec<u8>>)>,
     fx_rect: Rect,
     logo: Option<TextureHandle>,
     filmstrip: Vec<FilmItem>,
@@ -829,13 +834,13 @@ impl EditorApp {
             }
         });
 
-        let (thumb_tx, thumb_jobs) = mpsc::channel::<u8>();
+        let (thumb_tx, thumb_jobs) = mpsc::channel::<(u8, u8)>();
         let (thumb_done, thumb_rx) = mpsc::channel();
         let thumb_wake = wake.clone();
         thread::spawn(move || {
             let src = image::load_from_memory(include_bytes!("../assets/thumb.png")).expect("bundled thumbnail").to_rgba8();
-            while let Ok(effect) = thumb_jobs.recv() {
-                let _ = thumb_done.send((effect, apply_grade(&src, &Grade { effect, ..Grade::default() })));
+            while let Ok((effect, strength)) = thumb_jobs.recv() {
+                let _ = thumb_done.send((effect as usize * 3 + strength as usize, apply_grade(&src, &Grade { effect, strength, ..Grade::default() })));
                 if let Some(ctx) = thumb_wake.get() {
                     ctx.request_repaint();
                 }
@@ -843,8 +848,10 @@ impl EditorApp {
         });
 
         Self {
-            thumbs: vec![None; EFFECTS.len()],
-            thumb_asked: [false; EFFECTS.len()],
+            thumbs: vec![None; EFFECTS.len() * 3],
+            thumb_asked: [false; EFFECTS.len() * 3],
+            fx_sub: None,
+            fx_sub_shown: 0,
             thumb_tx,
             thumb_rx,
             fx_rect: Rect::NOTHING,
@@ -970,6 +977,26 @@ impl EditorApp {
                 self.full_res = Some(full);
                 self.status = format!("{} x {} px", fw, fh);
             }
+        }
+    }
+
+    /// A 4:3 effect thumbnail; the selection ring goes round the picture only.
+    #[allow(clippy::too_many_arguments)]
+    fn effect_tile(&mut self, p: &Painter, pic: Rect, effect: usize, level: usize, on: bool, hovered: bool, fade: f32) {
+        p.rect_filled(pic, 10.0, rgba(0, 0, 0, 55).gamma_multiply(fade));
+        if hovered {
+            p.rect_filled(pic, 10.0, tint(16).gamma_multiply(fade));
+        }
+        let key = effect * 3 + level;
+        if let Some(tex) = &self.thumbs[key] {
+            let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+            p.image(tex.id(), pic, uv, Color32::WHITE.gamma_multiply(fade));
+        } else if !self.thumb_asked[key] {
+            self.thumb_asked[key] = true;
+            let _ = self.thumb_tx.send((effect as u8, level as u8));
+        }
+        if on {
+            p.rect_stroke(pic.expand(2.0), 12.0, Stroke::new(1.5_f32, white(190).gamma_multiply(fade)), StrokeKind::Outside);
         }
     }
 
@@ -1128,7 +1155,7 @@ impl EditorApp {
             if path.extension().is_none() {
                 path.set_extension(ext);
             }
-            let gpu_ok = self.grade.effect == 0 || self.grade.effect == PIXEL_SORT || gpu::run(&[0; 4], 1, 1, 0).is_some();
+            let gpu_ok = self.grade.effect == 0 || self.grade.effect == PIXEL_SORT || gpu::run(&[0; 4], 1, 1, 0, 1).is_some();
             let result = if gpu_ok { encode(full, &self.grade, self.crop, o).map_err(|e| e.to_string()) } else { Err("no usable GPU for this effect".into()) };
             let result = result
                 .and_then(|bytes| std::fs::write(&path, bytes).map_err(|e| e.to_string()));
@@ -1229,7 +1256,7 @@ impl eframe::App for EditorApp {
         while let Ok((i, img)) = self.thumb_rx.try_recv() {
             let size = [img.width() as usize, img.height() as usize];
             let cimg = ColorImage::from_rgba_unmultiplied(size, img.as_raw());
-            self.thumbs[i as usize] = Some(ctx.load_texture(format!("fx{i}"), cimg, smooth_tex()));
+            self.thumbs[i] = Some(ctx.load_texture(format!("fx{i}"), cimg, smooth_tex()));
         }
 
         if let Some(graded) = self.rx.try_iter().last() {
@@ -1994,16 +2021,19 @@ impl eframe::App for EditorApp {
             }
 
             // ---- auto-hiding effects strip on the left
-            let pitch = 76.0;
+            let pitch = 92.0;
             let fx_h = (EFFECTS.len() as f32 * pitch + 50.0).min(h - 120.0);
-            let fx_final = Rect::from_min_size(pos2(area.left() + 14.0, area.top() + 72.0), vec2(116.0, fx_h));
+            let fx_final = Rect::from_min_size(pos2(area.left() + 14.0, area.top() + 72.0), vec2(120.0, fx_h));
             let was_open = self.fx_rect.is_positive();
             let zone = Rect::from_min_max(
                 pos2(area.left(), fx_final.top()),
-                pos2(if was_open { fx_final.right() + 12.0 } else { area.left() + 56.0 }, fx_final.bottom()),
+                pos2(if was_open { fx_final.right() + if self.fx_sub.is_some() { 140.0 } else { 12.0 } } else { area.left() + 56.0 }, fx_final.bottom()),
             );
             let want = ctx.input(|i| i.pointer.hover_pos()).is_some_and(|p| zone.contains(p));
             self.fx_rect = if want { zone } else { Rect::NOTHING };
+            if !want || ctx.input(|i| i.key_pressed(Key::Escape)) {
+                self.fx_sub = None;
+            }
             let t = ctx.animate_bool_with_time(egui::Id::new("fx_vis"), want, 0.22);
             let t = t * t * (3.0 - 2.0 * t);
             if t < 0.98 {
@@ -2039,32 +2069,53 @@ impl eframe::App for EditorApp {
                                 continue; // off screen: neither rendered nor drawn
                             }
                             if resp.hovered() { ui.ctx().set_cursor_icon(CursorIcon::PointingHand); }
-                            if resp.clicked() && self.active_idx.is_some() && self.grade.effect != i as u8 {
+                            if resp.clicked() && self.active_idx.is_some() && (self.grade.effect != i as u8 || self.grade.strength != 1) {
                                 self.history.push((self.grade, self.crop));
                                 self.grade.effect = i as u8;
+                                self.grade.strength = 1;
                             }
-                            let p = ui.painter();
+                            if resp.secondary_clicked() && i != 0 {
+                                self.fx_sub = if self.fx_sub == Some(i as u8) { None } else { Some(i as u8) };
+                            }
+                            let pic = Rect::from_center_size(pos2(row.center().x, row.top() + 36.0), vec2(84.0, 63.0));
                             let on = self.grade.effect == i as u8;
-                            let card = row.shrink2(vec2(10.0, 2.0));
-                            if on || resp.hovered() {
-                                p.rect_filled(card, 10.0, tint(if on { 26 } else { 14 }));
-                            }
-                            if on {
-                                p.rect_stroke(card, 10.0, Stroke::new(1.5_f32, white(190)), StrokeKind::Inside);
-                            }
-                            let pic = Rect::from_center_size(pos2(row.center().x, row.top() + 29.0), vec2(72.0, 46.0));
-                            p.rect_filled(pic, 8.0, rgba(0, 0, 0, 45));
-                            if let Some(tex) = &self.thumbs[i] {
-                                let side = Rect::from_center_size(pic.center(), vec2(44.0, 44.0));
-                                let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
-                                p.image(tex.id(), side, uv, Color32::WHITE);
-                            } else if !self.thumb_asked[i] {
-                                self.thumb_asked[i] = true;
-                                let _ = self.thumb_tx.send(i as u8);
-                            }
-                            p.text(pos2(row.center().x, row.top() + 63.0), Align2::CENTER_CENTER, *name, sans(11.0), white(if on { 255 } else { 200 }));
+                            let p = ui.painter().clone();
+                            self.effect_tile(&p, pic, i, 1, on, resp.hovered(), 1.0);
+                            p.text(pos2(row.center().x, row.top() + 80.0), Align2::CENTER_CENTER, *name, sans(11.0), white(if on { 255 } else { 200 }));
                         }
                     });
+            }
+
+            // ---- right-click substrip: three strengths of one effect
+            if let Some(e) = self.fx_sub {
+                self.fx_sub_shown = e;
+            }
+            let st = ctx.animate_bool_with_time(egui::Id::new("fx_sub"), self.fx_sub.is_some(), 0.16);
+            if st > 0.01 && t > 0.01 {
+                let e = self.fx_sub_shown as usize;
+                let slide = 1.0 - (1.0 - st).powi(3);
+                let fade = (st * 1.5).min(1.0) * t;
+                let sr = Rect::from_min_size(pos2(fx_final.right() + 8.0 - (1.0 - slide) * 22.0, fx_final.top() + 56.0), vec2(120.0, 3.0 * pitch + 46.0));
+                paint.rect_filled(sr, 16.0, glass_bar.gamma_multiply(fade));
+                paint.text(pos2(sr.center().x, sr.top() + 20.0), Align2::CENTER_CENTER, EFFECTS[e], semibold(12.0), white(240).gamma_multiply(fade));
+                for (level, word) in ["Soft", "Medium", "Heavy"].into_iter().enumerate() {
+                    let row = Rect::from_min_size(pos2(sr.left(), sr.top() + 38.0 + level as f32 * pitch), vec2(sr.width(), pitch));
+                    let pic = Rect::from_center_size(pos2(row.center().x, row.top() + 36.0), vec2(84.0, 63.0));
+                    let mut hovered = false;
+                    if self.fx_sub.is_some() {
+                        let resp = ui.interact(row, egui::Id::new(("fx_level", level)), Sense::click());
+                        hovered = resp.hovered();
+                        if hovered { ctx.set_cursor_icon(CursorIcon::PointingHand); }
+                        let new = (e as u8, level as u8);
+                        if resp.clicked() && self.active_idx.is_some() && (self.grade.effect, self.grade.strength) != new {
+                            self.history.push((self.grade, self.crop));
+                            (self.grade.effect, self.grade.strength) = new;
+                        }
+                    }
+                    let on = self.grade.effect == e as u8 && self.grade.strength == level as u8;
+                    self.effect_tile(&paint, pic, e, level, on, hovered, fade);
+                    paint.text(pos2(row.center().x, row.top() + 80.0), Align2::CENTER_CENTER, format!("{word} {}", EFFECTS[e]), sans(10.0), white(if on { 255 } else { 200 }).gamma_multiply(fade));
+                }
             }
 
             self.export_dialog(ctx);
