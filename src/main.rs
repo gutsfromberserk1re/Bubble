@@ -471,9 +471,50 @@ const EFFECTS: [&str; 29] = [
 ];
 const PIXEL_SORT: u8 = 20;
 
+/// Every effect's three variants, named in full. Glow keeps Soft / Medium / Heavy.
+fn variant_names(effect: usize) -> Option<[&'static str; 3]> {
+    Some(match effect {
+        1 => ["Faded Mono", "Mono", "Red Filter"],
+        2 => ["Cyanotype", "Sepia", "Selenium"],
+        3 => ["Solarize", "Invert", "Luma Invert"],
+        4 => ["Subtle Poster", "Poster", "Bold Poster"],
+        5 => ["Fine Grain", "Film Grain", "Color Grain"],
+        6 => ["Fine Pixel", "Pixel", "Pixel Grid"],
+        7 => ["Motion Blur", "Blur", "Zoom Blur"],
+        9 => ["Horizontal Chroma", "Radial Chroma", "Diagonal Chroma"],
+        10 => ["Amber Halo", "Halation", "Crimson Halo"],
+        11 => ["Flat CRT", "CRT", "Bulb CRT"],
+        12 => ["Mild Fisheye", "Fisheye", "Pincushion"],
+        13 => ["Teal Cross", "Cross Process", "Magenta Cross"],
+        14 => ["Slip Mosh", "Datamosh", "Smear Mosh"],
+        15 => ["Vertical Split", "RGB Split", "Diagonal Split"],
+        16 => ["Burn Left", "Film Burn", "Burn Edges"],
+        17 => ["Slip Glitch", "Glitch", "Hard Glitch"],
+        18 => ["6-Fold", "8-Fold", "14-Fold"],
+        19 => ["Soft Prism", "Prism", "Linear Prism"],
+        20 => ["Shadow Sort", "Pixel Sort", "Highlight Sort"],
+        21 => ["Subtle Orton", "Orton", "Dream Haze"],
+        22 => ["Mono IR", "Infrared", "Aerochrome"],
+        23 => ["Mono ASCII", "Color ASCII", "Matrix ASCII"],
+        24 => ["Line Art", "Ink", "Blueprint"],
+        25 => ["Mono Dots", "Halftone", "Pop Dots"],
+        26 => ["Fine Print", "Newsprint", "Red Print"],
+        27 => ["Soft Silver", "Silver Gelatin", "Hard Silver"],
+        28 => ["Wobble Mod", "Rainbow Mod", "Rolling Mod"],
+        _ => return None,
+    })
+}
+
+fn variant_label(effect: usize, level: usize) -> String {
+    match variant_names(effect) {
+        Some(names) => names[level].to_string(),
+        None => format!("{} {}", ["Soft", "Medium", "Heavy"][level], EFFECTS[effect]),
+    }
+}
+
 /// Sorts each row's mid-tone runs by brightness. A real sort is far quicker on the CPU than in a shader.
 fn pixel_sort(rgba: &mut [u8], w: u32, strength: u8) {
-    let (lo, hi) = [(90, 190), (60, 225), (25, 250)][strength.min(2) as usize];
+    let (lo, hi) = [(5, 100), (60, 225), (150, 252)][strength.min(2) as usize];
     let luma = |p: &[u8; 4]| (p[0] as u32 * 54 + p[1] as u32 * 183 + p[2] as u32 * 19) >> 8;
     rgba.par_chunks_mut(w as usize * 4).for_each(|row| {
         let mut px: Vec<[u8; 4]> = row.chunks_exact(4).map(|c| [c[0], c[1], c[2], c[3]]).collect();
@@ -983,9 +1024,9 @@ impl EditorApp {
     /// A 4:3 effect thumbnail; the selection ring goes round the picture only.
     #[allow(clippy::too_many_arguments)]
     fn effect_tile(&mut self, p: &Painter, pic: Rect, effect: usize, level: usize, on: bool, hovered: bool, fade: f32) {
-        p.rect_filled(pic, 10.0, rgba(0, 0, 0, 55).gamma_multiply(fade));
+        p.rect_filled(pic, 0.0, rgba(0, 0, 0, 55).gamma_multiply(fade));
         if hovered {
-            p.rect_filled(pic, 10.0, tint(16).gamma_multiply(fade));
+            p.rect_filled(pic, 0.0, tint(16).gamma_multiply(fade));
         }
         let key = effect * 3 + level;
         if let Some(tex) = &self.thumbs[key] {
@@ -996,7 +1037,7 @@ impl EditorApp {
             let _ = self.thumb_tx.send((effect as u8, level as u8));
         }
         if on {
-            p.rect_stroke(pic.expand(2.0), 12.0, Stroke::new(1.5_f32, white(190).gamma_multiply(fade)), StrokeKind::Outside);
+            p.rect_stroke(pic.expand(2.0), 0.0, Stroke::new(1.5_f32, white(190).gamma_multiply(fade)), StrokeKind::Outside);
         }
     }
 
@@ -1008,6 +1049,15 @@ impl EditorApp {
         let blur = self.export_blur.get_or_insert_with(|| {
             let k = 160.0 / full.width().max(full.height()) as f32;
             let small = imageops::thumbnail(full, ((full.width() as f32 * k) as u32).max(1), ((full.height() as f32 * k) as u32).max(1));
+            let small = if self.crop != CropRect::default() {
+                let (sw, sh) = small.dimensions();
+                let (cw, ch) = cropped_size(sw, sh, self.crop);
+                let x = ((self.crop.min_x * sw as f32).round() as u32).min(sw - 1);
+                let y = ((self.crop.min_y * sh as f32).round() as u32).min(sh - 1);
+                imageops::crop_imm(&small, x, y, cw.min(sw - x), ch.min(sh - y)).to_image()
+            } else {
+                small
+            };
             let soft_img = imageops::blur(&apply_grade(&small, &self.grade), 4.0);
             let size = [soft_img.width() as usize, soft_img.height() as usize];
             ctx.load_texture("export_blur", ColorImage::from_rgba_unmultiplied(size, soft_img.as_raw()), TextureOptions::LINEAR)
@@ -1286,6 +1336,9 @@ impl eframe::App for EditorApp {
             ctx.request_repaint();
         }
 
+        if self.crop_mode && ctx.input(|i| i.key_pressed(Key::Enter) || i.key_pressed(Key::Escape)) {
+            self.crop_mode = false;
+        }
         if ctx.input(|i| i.key_pressed(Key::Z) && i.modifiers.command && i.modifiers.shift) {
             self.redo();
         } else if ctx.input(|i| i.key_pressed(Key::Z) && i.modifiers.command) {
@@ -1313,16 +1366,7 @@ impl eframe::App for EditorApp {
             let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
             // hand the drag to the OS on the press itself, without waiting for the pointer to travel
             if win_drag.hovered() && ctx.input(|i| i.pointer.primary_pressed()) {
-                let now = ctx.input(|i| i.time);
-                let id = egui::Id::new("title_press");
-                let last: Option<f64> = ctx.data(|d| d.get_temp(id));
-                if last.is_some_and(|t| now - t < 0.35) {
-                    ctx.send_viewport_cmd(ViewportCommand::Maximized(!maximized));
-                    ctx.data_mut(|d| d.remove::<f64>(id));
-                } else {
-                    ctx.data_mut(|d| d.insert_temp(id, now));
-                    ctx.send_viewport_cmd(ViewportCommand::StartDrag);
-                }
+                ctx.send_viewport_cmd(ViewportCommand::StartDrag);
             }
 
             // macOS traffic lights, glyphs appear when the group is hovered
@@ -1516,6 +1560,7 @@ impl eframe::App for EditorApp {
             if e_hit.clicked() {
                 // the photo or its edits may have changed, so estimate again
                 self.export_open = self.full_res.is_some();
+                self.crop_mode = false;
                 self.export_est = None;
                 self.export_blur = None;
             }
@@ -1835,11 +1880,15 @@ impl eframe::App for EditorApp {
             let full_w = self.full_res.as_ref().map(|f| f.width() as f32).unwrap_or(1.0);
             let tex_opt = if self.before_mode { self.orig_tex.as_ref() } else { self.edit_tex.as_ref() };
             if let Some(tex) = tex_opt {
-                let sz = self.orig_tex.as_ref().map_or_else(|| tex.size_vec2(), |t| t.size_vec2());
+                let tsz = self.orig_tex.as_ref().map_or_else(|| tex.size_vec2(), |t| t.size_vec2());
+                // while cropping show the whole photo; otherwise only the kept part
+                let vc = if self.crop_mode { CropRect::default() } else { self.crop };
+                let view_uv = Rect::from_min_max(pos2(vc.min_x, vc.min_y), pos2(vc.max_x, vc.max_y));
+                let sz = vec2(tsz.x * (vc.max_x - vc.min_x), tsz.y * (vc.max_y - vc.min_y));
                 let fit = (stage_rect.width() / sz.x.max(1.0)).min(stage_rect.height() / sz.y.max(1.0));
                 let disp = sz * fit * self.zoom.clamp(0.25, 3.0);
                 let img_r = Rect::from_center_size(stage_rect.center(), disp);
-                self.view_pct = disp.x / full_w.max(1.0) * 100.0;
+                self.view_pct = disp.x / (full_w * (vc.max_x - vc.min_x)).max(1.0) * 100.0;
                 self.photo_rect = img_r;
 
                 let stage_hover = ui.interact(stage_rect, egui::Id::new("stage_hover"), Sense::hover());
@@ -1854,6 +1903,7 @@ impl eframe::App for EditorApp {
                     sp.rect_filled(img_r.expand(q as f32 * 3.0), 12.0 + q as f32 * 3.0, rgba(0, 0, 0, 7));
                 }
                 egui::Image::new((tex.id(), disp))
+                    .uv(view_uv)
                     .corner_radius(12.0)
                     .paint_at(&st_ui, img_r);
 
@@ -1885,19 +1935,44 @@ impl eframe::App for EditorApp {
                         sp.line_segment([pos2(crop_box.left(), hy_line), pos2(crop_box.right(), hy_line)], Stroke::new(0.7_f32, white(90)));
                     }
 
-                    let handle_r = Rect::from_center_size(crop_box.max, vec2(18.0, 18.0));
-                    let h_resp = ui.interact(handle_r, egui::Id::new("crop_se"), Sense::drag());
-                    if h_resp.hovered() || h_resp.dragged() {
-                        ctx.set_cursor_icon(CursorIcon::ResizeNwSe);
+                    let min_sz = 0.05;
+                    // drag inside the box to move it
+                    let body = ui.interact(crop_box, egui::Id::new("crop_body"), Sense::drag());
+                    if body.hovered() || body.dragged() { ctx.set_cursor_icon(CursorIcon::Move); }
+                    if body.drag_started() { self.history.push((self.grade, self.crop)); }
+                    if body.dragged() {
+                        let d = body.drag_delta() / img_r.size().max(vec2(1.0, 1.0));
+                        let (cw, ch) = (self.crop.max_x - self.crop.min_x, self.crop.max_y - self.crop.min_y);
+                        let nx = (self.crop.min_x + d.x).clamp(0.0, 1.0 - cw);
+                        let ny = (self.crop.min_y + d.y).clamp(0.0, 1.0 - ch);
+                        self.crop = CropRect { min_x: nx, min_y: ny, max_x: nx + cw, max_y: ny + ch };
                     }
-                    if h_resp.drag_started() {
-                        self.history.push((self.grade, self.crop));
-                    }
-                    if h_resp.dragged() {
-                        if let Some(pos) = h_resp.interact_pointer_pos() {
-                            self.crop.max_x = ((pos.x - img_r.left()) / img_r.width().max(1.0)).clamp(self.crop.min_x + 0.1, 1.0);
-                            self.crop.max_y = ((pos.y - img_r.top()) / img_r.height().max(1.0)).clamp(self.crop.min_y + 0.1, 1.0);
+                    // eight handles: corners and edge midpoints
+                    let hs: [(i32, i32); 8] = [(-1, -1), (1, -1), (1, 1), (-1, 1), (0, -1), (1, 0), (0, 1), (-1, 0)];
+                    for (i, (fx, fy)) in hs.into_iter().enumerate() {
+                        let pt = pos2(
+                            match fx { -1 => crop_box.left(), 1 => crop_box.right(), _ => crop_box.center().x },
+                            match fy { -1 => crop_box.top(), 1 => crop_box.bottom(), _ => crop_box.center().y },
+                        );
+                        let resp = ui.interact(Rect::from_center_size(pt, vec2(20.0, 20.0)), egui::Id::new(("crop_h", i)), Sense::drag());
+                        if resp.hovered() || resp.dragged() {
+                            ctx.set_cursor_icon(match (fx, fy) {
+                                (0, _) => CursorIcon::ResizeVertical,
+                                (_, 0) => CursorIcon::ResizeHorizontal,
+                                (a, b) if a == b => CursorIcon::ResizeNwSe,
+                                _ => CursorIcon::ResizeNeSw,
+                            });
                         }
+                        if resp.drag_started() { self.history.push((self.grade, self.crop)); }
+                        if resp.dragged() {
+                            let d = resp.drag_delta() / img_r.size().max(vec2(1.0, 1.0));
+                            let c = &mut self.crop;
+                            if fx == -1 { c.min_x = (c.min_x + d.x).clamp(0.0, c.max_x - min_sz); }
+                            if fx == 1 { c.max_x = (c.max_x + d.x).clamp(c.min_x + min_sz, 1.0); }
+                            if fy == -1 { c.min_y = (c.min_y + d.y).clamp(0.0, c.max_y - min_sz); }
+                            if fy == 1 { c.max_y = (c.max_y + d.y).clamp(c.min_y + min_sz, 1.0); }
+                        }
+                        paint.circle(pt, 4.5, Color32::WHITE, Stroke::new(1.0_f32, rgba(0, 0, 0, 120)));
                     }
                 }
             } else {
@@ -2098,7 +2173,7 @@ impl eframe::App for EditorApp {
                 let sr = Rect::from_min_size(pos2(fx_final.right() + 8.0 - (1.0 - slide) * 22.0, fx_final.top() + 56.0), vec2(120.0, 3.0 * pitch + 46.0));
                 paint.rect_filled(sr, 16.0, glass_bar.gamma_multiply(fade));
                 paint.text(pos2(sr.center().x, sr.top() + 20.0), Align2::CENTER_CENTER, EFFECTS[e], semibold(12.0), white(240).gamma_multiply(fade));
-                for (level, word) in ["Soft", "Medium", "Heavy"].into_iter().enumerate() {
+                for level in 0..3usize {
                     let row = Rect::from_min_size(pos2(sr.left(), sr.top() + 38.0 + level as f32 * pitch), vec2(sr.width(), pitch));
                     let pic = Rect::from_center_size(pos2(row.center().x, row.top() + 36.0), vec2(84.0, 63.0));
                     let mut hovered = false;
@@ -2114,7 +2189,7 @@ impl eframe::App for EditorApp {
                     }
                     let on = self.grade.effect == e as u8 && self.grade.strength == level as u8;
                     self.effect_tile(&paint, pic, e, level, on, hovered, fade);
-                    paint.text(pos2(row.center().x, row.top() + 80.0), Align2::CENTER_CENTER, format!("{word} {}", EFFECTS[e]), sans(10.0), white(if on { 255 } else { 200 }).gamma_multiply(fade));
+                    paint.text(pos2(row.center().x, row.top() + 80.0), Align2::CENTER_CENTER, variant_label(e, level), sans(10.0), white(if on { 255 } else { 200 }).gamma_multiply(fade));
                 }
             }
 

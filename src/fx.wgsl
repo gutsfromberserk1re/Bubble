@@ -66,93 +66,204 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     let long = max(p.w, p.h);
     let uv = (vec2<f32>(f32(x), f32(y)) + 0.5) / vec2<f32>(f32(p.w), f32(p.h));
     var c = px(x, y);
-    // soft, medium, heavy
+    // every effect reads `s` (0, 1, 2) as its own three variants; the middle one is the default look
+    let s = min(p.strength, 2u);
     var levels = array<f32, 3>(0.5, 1.0, 1.8);
-    let k = levels[min(p.strength, 2u)];
-    let original = c;
+    let k = levels[s];
     switch p.effect {
-        case 1u: { c = vec4<f32>(vec3<f32>(luma(c.rgb)), c.a); }
+        // mono: faded, plain, red filter
+        case 1u: {
+            let l = luma(c.rgb);
+            var v = l;
+            if (s == 0u) { v = l * 0.8 + 0.1; }
+            if (s == 2u) {
+                v = dot(c.rgb, vec3<f32>(0.72, 0.25, 0.03));
+                v = clamp((v - 0.5) * 1.2 + 0.5, 0.0, 1.0);
+            }
+            c = vec4<f32>(vec3<f32>(v), c.a);
+        }
+        // toning: cyanotype, sepia, selenium
         case 2u: {
             let l = luma(c.rgb);
-            c = vec4<f32>(l * 1.08 + 0.05, l * 0.95 + 0.02, l * 0.74, c.a);
+            if (s == 0u) {
+                c = vec4<f32>(l * 0.55, l * 0.82 + 0.03, l + 0.12, c.a);
+            } else if (s == 1u) {
+                c = vec4<f32>(l * 1.08 + 0.05, l * 0.95 + 0.02, l * 0.74, c.a);
+            } else {
+                c = vec4<f32>(l + 0.03, l * 0.86, l + 0.06, c.a);
+            }
         }
-        case 3u: { c = vec4<f32>(1.0 - c.rgb, c.a); }
-        case 4u: { c = vec4<f32>(round(c.rgb * 4.0) / 4.0, c.a); }
+        // solarize, invert, luminance-only invert
+        case 3u: {
+            if (s == 0u) {
+                c = vec4<f32>(select(1.0 - c.rgb, c.rgb, c.rgb < vec3<f32>(0.5)), c.a);
+            } else if (s == 1u) {
+                c = vec4<f32>(1.0 - c.rgb, c.a);
+            } else {
+                let l = luma(c.rgb);
+                c = vec4<f32>(clamp(c.rgb * ((1.0 - l) / max(l, 0.04)), vec3<f32>(0.0), vec3<f32>(1.0)), c.a);
+            }
+        }
+        // poster: 8, 4 or 3 levels
+        case 4u: {
+            var steps = array<f32, 3>(8.0, 4.0, 3.0);
+            let n = steps[s];
+            c = vec4<f32>(round(c.rgb * n) / n, c.a);
+        }
+        // grain: fine, film, coloured
         case 5u: {
-            let cell = max(long / 900u, 1u);
-            var n = (id.x / cell) * 374761393u ^ (id.y / cell) * 668265263u;
-            n = (n ^ (n >> 13u)) * 1274126177u;
-            c = vec4<f32>(c.rgb + (f32(n >> 24u) / 255.0 - 0.5) * 0.18, c.a);
+            var cells = array<u32, 3>(1600u, 900u, 450u);
+            var amts = array<f32, 3>(0.10, 0.18, 0.30);
+            let cell = max(long / cells[s], 1u);
+            let cx = id.x / cell;
+            let cy = id.y / cell;
+            var n = vec3<f32>(hash(cx, cy) - 0.5);
+            if (s == 2u) {
+                n = vec3<f32>(hash(cx, cy), hash(cx + 13u, cy + 7u), hash(cx + 29u, cy + 3u)) - 0.5;
+            }
+            c = vec4<f32>(c.rgb + n * amts[s], c.a);
         }
+        // pixelate: fine, normal, chunky with a grid
         case 6u: {
-            let b = i32(max(u32(f32(long / 96u) * k), 2u));
+            var divs = array<u32, 3>(170u, 96u, 60u);
+            let b = i32(max(long / divs[s], 2u));
             c = px((x / b) * b + b / 2, (y / b) * b + b / 2);
+            if (s == 2u && (x % b == 0 || y % b == 0)) {
+                c = vec4<f32>(c.rgb * 0.55, c.a);
+            }
         }
-        case 7u: { c = vec4<f32>(disc(x, y, f32(long) / 90.0 * k, false), c.a); }
+        // blur: motion, gaussian, zoom
+        case 7u: {
+            if (s == 1u) {
+                c = vec4<f32>(disc(x, y, f32(long) / 90.0, false), c.a);
+            } else {
+                var sum = vec3<f32>(0.0);
+                var tot = 0.0;
+                let ctr = vec2<f32>(f32(p.w), f32(p.h)) * 0.5;
+                let d = vec2<f32>(f32(x), f32(y)) - ctr;
+                for (var i = 0; i < 25; i++) {
+                    let t = f32(i) / 24.0;
+                    var sm = c;
+                    if (s == 0u) {
+                        sm = px(x + i32(round((t - 0.5) * f32(long) / 28.0)), y);
+                    } else {
+                        let q = ctr + d * (1.0 - 0.12 * t);
+                        sm = px(i32(round(q.x)), i32(round(q.y)));
+                    }
+                    sum += sm.rgb * sm.a;
+                    tot += sm.a;
+                }
+                c = vec4<f32>(sum / max(tot, 0.0001), c.a);
+            }
+        }
+        // glow stays soft / medium / heavy
         case 8u: {
             let g = disc(x, y, f32(long) / 40.0 * k, true) * 1.4 * k;
             c = vec4<f32>(1.0 - (1.0 - c.rgb) * (1.0 - clamp(g, vec3<f32>(0.0), vec3<f32>(1.0))), c.a);
         }
+        // chroma: horizontal, radial, diagonal
         case 9u: {
-            let off = (vec2<f32>(f32(x), f32(y)) - vec2<f32>(f32(p.w), f32(p.h)) * 0.5) * 0.012 * k;
-            let o = vec2<i32>(round(off));
+            var o = vec2<i32>(0);
+            if (s == 0u) {
+                o = vec2<i32>(i32(f32(long) / 220.0), 0);
+            } else if (s == 1u) {
+                o = vec2<i32>(round((vec2<f32>(f32(x), f32(y)) - vec2<f32>(f32(p.w), f32(p.h)) * 0.5) * 0.012));
+            } else {
+                let d = i32(f32(long) / 150.0);
+                o = vec2<i32>(d, d);
+            }
             c = vec4<f32>(px(x + o.x, y + o.y).r, c.g, px(x - o.x, y - o.y).b, c.a);
         }
-        // halation: red-orange bleed from the highlights
+        // halation: amber halo, classic red-orange, wide crimson
         case 10u: {
-            let g = disc(x, y, f32(long) / 55.0, true);
-            c = vec4<f32>(1.0 - (1.0 - c.rgb) * (1.0 - clamp(g * vec3<f32>(1.6, 0.45, 0.15), vec3<f32>(0.0), vec3<f32>(1.0))), c.a);
+            var radii = array<f32, 3>(90.0, 55.0, 28.0);
+            var tints = array<vec3<f32>, 3>(vec3<f32>(1.3, 0.75, 0.35), vec3<f32>(1.6, 0.45, 0.15), vec3<f32>(1.5, 0.12, 0.3));
+            let g = disc(x, y, f32(long) / radii[s], true);
+            c = vec4<f32>(1.0 - (1.0 - c.rgb) * (1.0 - clamp(g * tints[s], vec3<f32>(0.0), vec3<f32>(1.0))), c.a);
         }
-        // CRT: curved tube, scanlines, phosphor triads
+        // CRT: flat, curved, bulging tube with a heavy mask
         case 11u: {
+            var curv = array<f32, 3>(0.0, 0.05, 0.11);
+            var amts = array<f32, 3>(0.85, 1.0, 1.5);
             var q = uv * 2.0 - 1.0;
-            q *= 1.0 + 0.05 * k * vec2<f32>(q.y * q.y, q.x * q.x);
-            let s = sample_uv(q * 0.5 + 0.5);
+            q *= 1.0 + curv[s] * vec2<f32>(q.y * q.y, q.x * q.x);
+            let sm = sample_uv(q * 0.5 + 0.5);
             let cell = max(f32(long) / 480.0, 1.0);
             let line = 0.72 + 0.28 * pow(sin(f32(y) / cell * 1.5708), 2.0);
-            let amount = min(k, 1.5);
             var mask = vec3<f32>(0.78);
             mask[u32(f32(x) / cell) % 3u] = 1.2;
             let inside = select(0.0, 1.0, max(abs(q.x), abs(q.y)) <= 1.0);
-            c = vec4<f32>(mix(s.rgb, s.rgb * mask * line, amount) * inside * (1.15 - 0.2 * dot(q, q)), s.a);
+            c = vec4<f32>(mix(sm.rgb, sm.rgb * mask * line, amts[s]) * inside * (1.15 - 0.2 * dot(q, q)), sm.a);
         }
+        // lens: mild fisheye, fisheye, pincushion
         case 12u: {
             let q = (uv - 0.5) * 2.0;
-            c = sample_uv(q * (1.0 - 0.45 * k + 0.315 * k * dot(q, q)) * 0.5 + 0.5);
+            if (s == 2u) {
+                c = sample_uv(q * (0.85 + 0.15 * dot(q, q)) * 0.5 + 0.5);
+            } else {
+                var kk = 0.5;
+                if (s == 1u) { kk = 1.0; }
+                c = sample_uv(q * (1.0 - 0.45 * kk + 0.315 * kk * dot(q, q)) * 0.5 + 0.5);
+            }
         }
+        // cross process: teal, classic, magenta
         case 13u: {
-            let s = c.rgb * c.rgb * (3.0 - 2.0 * c.rgb);
-            c = vec4<f32>(s.r * 1.05, s.g * 1.04, c.b * 0.7 + 0.15, c.a);
+            let sm = c.rgb * c.rgb * (3.0 - 2.0 * c.rgb);
+            if (s == 0u) {
+                c = vec4<f32>(sm.r * 0.85, sm.g * 1.08, c.b * 0.8 + 0.12, c.a);
+            } else if (s == 1u) {
+                c = vec4<f32>(sm.r * 1.05, sm.g * 1.04, c.b * 0.7 + 0.15, c.a);
+            } else {
+                c = vec4<f32>(sm.r * 1.12, sm.g * 0.9, c.b * 0.8 + 0.12, c.a);
+            }
         }
-        // datamosh (simulated): some macroblocks drag their neighbours' pixels along
+        // datamosh (simulated): slip sideways, drag blocks, or smear them downwards
         case 14u: {
+            var probs = array<f32, 3>(0.18, 0.38, 0.5);
             let b = max(long / 24u, 4u);
             let cell = vec2<u32>(id.x / b, id.y / b);
             let r = hash(cell.x, cell.y);
-            if (r > 1.0 - 0.38 * k) {
+            if (r > 1.0 - probs[s]) {
                 let dx = i32((hash(cell.y, cell.x + 7u) - 0.5) * f32(b) * 3.0);
-                let sy = select(y, i32(cell.y * b) + i32(id.y % max(b / 6u, 1u)), r > 0.85);
+                var smear = r > 0.85;
+                if (s == 0u) { smear = false; }
+                if (s == 2u) { smear = true; }
+                let sy = select(y, i32(cell.y * b) + i32(id.y % max(b / 6u, 1u)), smear);
                 c = px(x + dx, sy);
             }
         }
+        // rgb split: vertical, horizontal, diagonal
         case 15u: {
-            let d = i32(f32(long) / 70.0 * k);
-            let r = px(x - d, y);
-            let b = px(x + d, y);
+            let d = i32(f32(long) / 70.0);
+            var o = vec2<i32>(d, 0);
+            if (s == 0u) { o = vec2<i32>(0, d); }
+            if (s == 2u) { o = vec2<i32>(d, d); }
+            let r = px(x - o.x, y - o.y);
+            let b = px(x + o.x, y + o.y);
             c = vec4<f32>(r.r, c.g, b.b, max(c.a, max(r.a, b.a)));
         }
+        // film burn: from the left, from the right, from both edges
         case 16u: {
+            var kk = array<f32, 3>(0.9, 1.0, 1.3);
             let n = noise(uv * 3.0);
-            let edge = smoothstep(0.35, 1.0, (1.0 - uv.x) * 0.7 + n * 0.55);
+            var along = 1.0 - uv.x;
+            if (s == 0u) { along = uv.x; }
+            if (s == 2u) { along = abs(uv.x - 0.5) * 2.0; }
+            let edge = smoothstep(0.35, 1.0, along * 0.7 + n * 0.55);
             let burn = mix(vec3<f32>(1.0, 0.25, 0.02), vec3<f32>(1.0, 0.9, 0.55), smoothstep(0.6, 1.0, edge)) * edge;
-            c = vec4<f32>(1.0 - (1.0 - c.rgb) * (1.0 - clamp(burn * k, vec3<f32>(0.0), vec3<f32>(1.0))), max(c.a, edge));
+            c = vec4<f32>(1.0 - (1.0 - c.rgb) * (1.0 - clamp(burn * kk[s], vec3<f32>(0.0), vec3<f32>(1.0))), max(c.a, edge));
         }
+        // glitch: a few wide slips, many bands, dense hard tears
         case 17u: {
-            let band = u32(uv.y * 28.0);
+            var bands = array<f32, 3>(14.0, 28.0, 64.0);
+            var shift = array<f32, 3>(0.1, 0.14, 0.2);
+            var thr = array<f32, 3>(0.75, 0.65, 0.5);
+            var spl = array<f32, 3>(0.7, 1.0, 1.6);
+            let band = u32(uv.y * bands[s]);
             let r = hash(band, 11u);
             var dx = 0;
-            if (r > 0.65) { dx = i32((hash(band, 23u) - 0.5) * f32(p.w) * 0.14 * k); }
-            let d = i32(f32(long) / 120.0 * k);
+            if (r > thr[s]) { dx = i32((hash(band, 23u) - 0.5) * f32(p.w) * shift[s]); }
+            let d = i32(f32(long) / 120.0 * spl[s]);
             let m = px(x + dx, y);
             c = vec4<f32>(px(x + dx + d, y).r, m.g, px(x + dx - d, y).b, m.a);
         }
@@ -160,47 +271,74 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
             let size = vec2<f32>(f32(p.w), f32(p.h));
             let q = (uv - 0.5) * size;
             var folds = array<f32, 3>(6.0, 8.0, 14.0);
-            let seg = 6.2831853 / folds[min(p.strength, 2u)];
+            let seg = 6.2831853 / folds[s];
             var a = atan2(q.y, q.x);
             a = a - seg * floor(a / seg);
             a = abs(a - seg * 0.5);
             c = sample_uv(vec2<f32>(cos(a), sin(a)) * length(q) / size + 0.5);
         }
-        // prism: spectral copies fanned out from the centre
+        // prism: soft fan, classic fan, linear spectral smear
         case 19u: {
+            var spread = array<f32, 3>(0.05, 0.09, 0.0);
             var sum = vec3<f32>(0.0);
             var wt = vec3<f32>(0.0);
             var al = 0.0;
             for (var i = 0; i < 9; i++) {
                 let t = f32(i) / 8.0;
-                let s = sample_uv((uv - 0.5) * (1.0 + (t - 0.5) * 0.09 * k) + 0.5);
-                let k = max(vec3<f32>(1.0) - abs(vec3<f32>(t) - vec3<f32>(0.0, 0.5, 1.0)) * 2.0, vec3<f32>(0.0));
-                sum += s.rgb * k;
-                wt += k;
-                al = max(al, s.a);
+                var q = (uv - 0.5) * (1.0 + (t - 0.5) * spread[s]) + 0.5;
+                if (s == 2u) { q = uv + vec2<f32>((t - 0.5) * 0.05, 0.0); }
+                let sm = sample_uv(q);
+                let wgt = max(vec3<f32>(1.0) - abs(vec3<f32>(t) - vec3<f32>(0.0, 0.5, 1.0)) * 2.0, vec3<f32>(0.0));
+                sum += sm.rgb * wgt;
+                wt += wgt;
+                al = max(al, sm.a);
             }
             c = vec4<f32>(sum / wt, al);
         }
+        // orton: subtle, classic, warm dream haze
         case 21u: {
-            let soft = disc(x, y, f32(long) / 70.0, false);
-            let lift = 1.0 - (1.0 - c.rgb) * (1.0 - soft * min(0.65 * k, 1.0));
-            c = vec4<f32>(mix(lift, lift * soft * 1.25, 0.35), c.a);
+            var rad = array<f32, 3>(110.0, 70.0, 40.0);
+            var amt = array<f32, 3>(0.45, 0.65, 0.9);
+            let soft = disc(x, y, f32(long) / rad[s], false);
+            let lift = 1.0 - (1.0 - c.rgb) * (1.0 - soft * amt[s]);
+            var warm = vec3<f32>(1.0);
+            if (s == 2u) { warm = vec3<f32>(1.1, 1.0, 0.88); }
+            c = vec4<f32>(mix(lift, lift * soft * 1.25, 0.35) * warm, c.a);
         }
+        // infrared: mono, classic, aerochrome
         case 22u: {
-            let v = clamp(c.g * 1.5 + c.r * 0.25 - c.b * 0.55, 0.0, 1.0);
-            c = vec4<f32>(v, c.r * 0.55 + c.b * 0.2, c.b * 0.75 + c.r * 0.1, c.a);
+            if (s == 0u) {
+                let v = clamp(c.g * 1.5 + c.r * 0.25 - c.b * 0.55, 0.0, 1.0);
+                c = vec4<f32>(vec3<f32>(v), c.a);
+            } else if (s == 1u) {
+                let v = clamp(c.g * 1.5 + c.r * 0.25 - c.b * 0.55, 0.0, 1.0);
+                c = vec4<f32>(v, c.r * 0.55 + c.b * 0.2, c.b * 0.75 + c.r * 0.1, c.a);
+            } else {
+                c = vec4<f32>(clamp(c.g * 1.4 + c.r * 0.15, 0.0, 1.0), c.r * 0.6 + c.b * 0.15, c.b * 0.9, c.a);
+            }
         }
+        // ASCII: mono terminal, full colour, green phosphor rain
         case 23u: {
-            let cell = max(u32(f32(long / 128u) * k), 4u);
+            var divs = array<u32, 3>(190u, 128u, 100u);
+            let cell = max(long / divs[s], 5u);
             let m = px(i32(id.x / cell * cell + cell / 2u), i32(id.y / cell * cell + cell / 2u));
             var glyphs = array<u32, 9>(0u, 4096u, 65600u, 163153u, 15255086u, 13121101u, 15252014u, 13195790u, 11512810u);
-            let g = glyphs[u32(clamp(luma(m.rgb) * 8.99, 0.0, 8.0))];
+            let l = luma(m.rgb);
+            let g = glyphs[u32(clamp(l * 8.99, 0.0, 8.0))];
             let gx = (id.x % cell) * 5u / cell;
             let gy = (id.y % cell) * 5u / cell;
             let on = f32((g >> (gy * 5u + gx)) & 1u);
-            c = vec4<f32>(mix(vec3<f32>(0.03), min(m.rgb * 1.35 + 0.12, vec3<f32>(1.0)), on), m.a);
+            var ink = min(m.rgb * 1.35 + 0.12, vec3<f32>(1.0));
+            var bg = vec3<f32>(0.03);
+            if (s == 0u) {
+                ink = vec3<f32>(0.92, 0.94, 0.96);
+            } else if (s == 2u) {
+                ink = vec3<f32>(0.15, 1.0, 0.35) * (0.35 + 0.9 * l);
+                bg = vec3<f32>(0.0, 0.025, 0.0);
+            }
+            c = vec4<f32>(mix(bg, ink, on), m.a);
         }
-        // ink: Sobel outlines over three flat washes on paper
+        // ink: pure line art, ink wash, blueprint
         case 24u: {
             let d = i32(max(long / 700u, 1u));
             let tl = lum_at(x - d, y - d); let tr = lum_at(x + d, y - d);
@@ -209,48 +347,82 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
             let gy = bl + br + 2.0 * lum_at(x, y + d) - tl - tr - 2.0 * lum_at(x, y - d);
             let line = smoothstep(0.15, 0.5, sqrt(gx * gx + gy * gy));
             let wash = floor(luma(c.rgb) * 3.0 + 0.6) / 3.0;
-            c = vec4<f32>(mix(vec3<f32>(0.95, 0.93, 0.87) * (0.35 + 0.65 * wash), vec3<f32>(0.06), line), c.a);
-        }
-        // halftone: CMY dot screens at different angles
-        case 25u: {
-            let cell = max(f32(long) / 130.0 * k, 3.0);
-            var ink = vec3<f32>(0.0);
-            var angles = array<f32, 3>(0.26, 1.31, 0.0);
-            for (var i = 0; i < 3; i++) {
-                ink[i] = dot_screen(x, y, cell, angles[i], 1.0 - c[i]);
+            if (s == 0u) {
+                c = vec4<f32>(mix(vec3<f32>(0.97), vec3<f32>(0.05), line), c.a);
+            } else if (s == 1u) {
+                c = vec4<f32>(mix(vec3<f32>(0.95, 0.93, 0.87) * (0.35 + 0.65 * wash), vec3<f32>(0.06), line), c.a);
+            } else {
+                c = vec4<f32>(mix(vec3<f32>(0.06, 0.18, 0.42) * (0.7 + 0.6 * wash), vec3<f32>(0.9, 0.95, 1.0), line), c.a);
             }
-            c = vec4<f32>(1.0 - ink, c.a);
         }
+        // halftone: mono dots, CMY screens, coarse saturated pop dots
+        case 25u: {
+            var divs = array<f32, 3>(150.0, 130.0, 70.0);
+            let cell = max(f32(long) / divs[s], 3.0);
+            if (s == 0u) {
+                let ink = dot_screen(x, y, cell, 0.785, 1.0 - luma(c.rgb));
+                c = vec4<f32>(mix(vec3<f32>(0.98), vec3<f32>(0.04), ink), c.a);
+            } else {
+                var src = c.rgb;
+                if (s == 2u) { src = clamp((src - luma(src)) * 1.5 + luma(src), vec3<f32>(0.0), vec3<f32>(1.0)); }
+                var ink = vec3<f32>(0.0);
+                var angles = array<f32, 3>(0.26, 1.31, 0.0);
+                for (var i = 0; i < 3; i++) {
+                    ink[i] = dot_screen(x, y, cell, angles[i], 1.0 - src[i]);
+                }
+                c = vec4<f32>(1.0 - ink, c.a);
+            }
+        }
+        // newsprint: fine, classic, red ink
         case 26u: {
-            let cell = max(f32(long) / 170.0 * k, 2.5);
+            var divs = array<f32, 3>(260.0, 170.0, 170.0);
+            let cell = max(f32(long) / divs[s], 2.5);
             let ink = dot_screen(x, y, cell, 0.785, 1.0 - luma(c.rgb));
             let grain = (hash(id.x / 2u, id.y / 2u) - 0.5) * 0.1;
-            c = vec4<f32>(mix(vec3<f32>(0.85, 0.82, 0.73), vec3<f32>(0.13, 0.12, 0.11), ink) + grain, c.a);
+            var dark = vec3<f32>(0.13, 0.12, 0.11);
+            if (s == 2u) { dark = vec3<f32>(0.55, 0.08, 0.06); }
+            c = vec4<f32>(mix(vec3<f32>(0.85, 0.82, 0.73), dark, ink) + grain, c.a);
         }
+        // silver gelatin: soft, classic, hard and grainy
         case 27u: {
+            var gr = array<f32, 3>(0.05, 0.11, 0.2);
+            var vig = array<f32, 3>(0.3, 0.5, 0.8);
             var l = dot(c.rgb, vec3<f32>(0.35, 0.55, 0.1));
-            l = l * l * (3.0 - 2.0 * l);
+            if (s == 0u) { l = l * 0.85 + 0.08; }
+            if (s >= 1u) { l = l * l * (3.0 - 2.0 * l); }
+            if (s == 2u) { l = l * l * (3.0 - 2.0 * l); }
             let cell = max(long / 1100u, 1u);
-            l += (hash(id.x / cell, id.y / cell) - 0.5) * 0.11;
+            l += (hash(id.x / cell, id.y / cell) - 0.5) * gr[s];
             let q = uv - 0.5;
-            c = vec4<f32>(vec3<f32>(l) * vec3<f32>(1.02, 1.0, 0.97) * (1.0 - dot(q, q) * 0.5), c.a);
+            c = vec4<f32>(vec3<f32>(l) * vec3<f32>(1.02, 1.0, 0.97) * (1.0 - dot(q, q) * vig[s]), c.a);
         }
-        // CRT modulation: carrier interference rolling across the picture
+        // CRT modulation: wobbling sync, rainbow carrier, rolling tracking bars
         case 28u: {
-            let wob = sin(uv.y * 90.0) * f32(p.w) * 0.004 * k + sin(uv.y * 13.0) * f32(p.w) * 0.006 * k;
+            let w = f32(p.w);
+            var wob = 0.0;
+            var carrier = vec3<f32>(0.0);
+            var hum = 1.0;
+            var streak = 0.0;
+            if (s == 0u) {
+                wob = sin(uv.y * 60.0) * w * 0.012 + sin(uv.y * 9.0) * w * 0.016;
+                hum = 0.95 + 0.05 * sin(uv.y * 25.0);
+            } else if (s == 1u) {
+                wob = sin(uv.y * 90.0) * w * 0.004 + sin(uv.y * 13.0) * w * 0.006;
+                let ph = uv.x * 420.0 + uv.y * 60.0;
+                carrier = 0.22 * vec3<f32>(sin(ph), sin(ph + 2.09), sin(ph + 4.19));
+                hum = 0.9 + 0.1 * sin(uv.y * 25.0);
+            } else {
+                let band = fract(uv.y * 0.9 + 0.31);
+                let tear = smoothstep(0.0, 0.08, band) * (1.0 - smoothstep(0.08, 0.3, band));
+                let line = u32(uv.y * f32(p.h) / 3.0);
+                wob = tear * (hash(line, 5u) - 0.3) * w * 0.07 + sin(uv.y * 7.0) * w * 0.003;
+                hum = 0.78 + 0.22 * pow(0.5 + 0.5 * sin(uv.y * 5.5 + 1.0), 2.0);
+                streak = step(0.985, hash(line, 41u)) * 0.45 + tear * 0.25;
+                carrier = vec3<f32>(0.08 * sin(uv.y * 700.0));
+            }
             let m = px(x + i32(wob), y);
-            let carrier = vec3<f32>(
-                sin(uv.x * 420.0 + uv.y * 60.0),
-                sin(uv.x * 420.0 + uv.y * 60.0 + 2.09),
-                sin(uv.x * 420.0 + uv.y * 60.0 + 4.19));
-            let hum = 0.9 + 0.1 * sin(uv.y * 25.0);
-            c = vec4<f32>(m.rgb * (1.0 + 0.22 * k * carrier) * hum, m.a);
+            c = vec4<f32>((m.rgb * (1.0 + carrier) + streak) * hum, m.a);
         }
-        default: {}
-    }
-    // colour looks have no size to scale, so blend them weaker or push them further
-    switch p.effect {
-        case 1u, 2u, 3u, 4u, 5u, 10u, 13u, 22u, 24u, 27u: { c = mix(original, c, k); }
         default: {}
     }
     dst[id.y * p.w + id.x] = pack4x8unorm(clamp(c, vec4<f32>(0.0), vec4<f32>(1.0)));
