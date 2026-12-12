@@ -15,7 +15,7 @@ use std::thread;
 
 // ---- Constants & helpers ----------------------------------------------------
 const APP_NAME: &str = "Candela";
-const FROST: (u8, u8, u8, u8) = (0xD6, 0xD0, 0xD2, 0x58);
+const FROST: (u8, u8, u8, u8) = (0xB4, 0xAE, 0xB4, 0x30);
 const ACCENT: Color32 = Color32::from_rgb(82, 168, 255);
 
 static HAS_SEMI: AtomicBool = AtomicBool::new(false);
@@ -124,13 +124,11 @@ fn collapse(ui: &mut egui::Ui, key: &str, open: bool, add: impl FnOnce(&mut egui
     ui.allocate_space(vec2(w, h * t));
 }
 
-fn candle_icon(p: &Painter, r: Rect) {
-    p.rect_filled(r, 6.0, rgba(36, 30, 40, 255));
-    let c = r.center();
-    let flame = vec![c + vec2(0.0, -8.0), c + vec2(4.5, -0.5), c + vec2(3.0, 3.5), c + vec2(0.0, 5.0), c + vec2(-3.0, 3.5), c + vec2(-4.5, -0.5)];
-    p.add(Shape::convex_polygon(flame, rgba(255, 176, 66, 255), Stroke::NONE));
-    p.circle_filled(c + vec2(0.0, 2.0), 2.0, rgba(255, 236, 180, 255));
-    p.line_segment([c + vec2(-4.0, 8.0), c + vec2(4.0, 8.0)], Stroke::new(1.6_f32, white(200)));
+const ICON_PNG: &[u8] = include_bytes!("../assets/icon.png");
+
+fn icon_rgba(size: u32) -> image::RgbaImage {
+    let img = image::load_from_memory(ICON_PNG).expect("bundled icon is a valid PNG");
+    img.resize_exact(size, size, imageops::FilterType::Lanczos3).to_rgba8()
 }
 
 fn curl_arrow(p: &Painter, c: Pos2, flip: bool, col: Color32) {
@@ -566,6 +564,7 @@ enum WorkerMsg {
 
 struct EditorApp {
     glass: bool,
+    logo: Option<TextureHandle>,
     filmstrip: Vec<FilmItem>,
     active_idx: Option<usize>,
     full_res: Option<ImageBuffer<Rgba<u8>, Vec<u8>>>,
@@ -622,6 +621,7 @@ impl EditorApp {
 
         Self {
             glass,
+            logo: None,
             filmstrip: Vec::new(),
             active_idx: None,
             full_res: None,
@@ -885,7 +885,7 @@ impl eframe::App for EditorApp {
             // ---- 1. Acrylic window shell -------------------------------------------
             let rad = 10.0;
             // neutral and thin, so the Windows acrylic behind does the work
-            paint.rect_filled(area, rad, if self.glass { soft(255, 250, 250, 60) } else { soft(184, 176, 176, 255) });
+            paint.rect_filled(area, rad, if self.glass { soft(255, 250, 250, 18) } else { soft(184, 176, 176, 255) });
             paint.rect_stroke(area, rad, Stroke::new(1.0_f32, white(28)), StrokeKind::Inside);
 
             let win_drag = ui.interact(rc(0.0, 0.0, w, 76.0), egui::Id::new("win_drag"), Sense::click_and_drag());
@@ -928,8 +928,11 @@ impl eframe::App for EditorApp {
                     });
                 }
             }
-            candle_icon(&paint, rc(16.0, 40.0, 24.0, 24.0));
-            paint.text(area.min + vec2(48.0, 52.0), Align2::LEFT_CENTER, APP_NAME, semibold(13.0), soft(34, 32, 36, 255));
+            let logo = self.logo.get_or_insert_with(|| {
+                let img = ColorImage::from_rgba_unmultiplied([64, 64], icon_rgba(64).as_raw());
+                ctx.load_texture("logo", img, TextureOptions::LINEAR)
+            });
+            egui::Image::new((logo.id(), vec2(32.0, 32.0))).paint_at(ui, rc(14.0, 36.0, 32.0, 32.0));
 
             // ---- 2. Layout --------------------------------------------------------------
             let panel_w = (235.0 * s).clamp(210.0, 270.0);
@@ -1612,7 +1615,8 @@ fn main() -> eframe::Result<()> {
             .with_inner_size([1344.0, 756.0])
             .with_min_inner_size([1120.0, 640.0])
             .with_decorations(false)
-            .with_transparent(true),
+            .with_transparent(true)
+            .with_icon(egui::IconData { rgba: icon_rgba(256).into_raw(), width: 256, height: 256 }),
         ..Default::default()
     };
 
