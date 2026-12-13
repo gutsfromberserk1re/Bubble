@@ -18,7 +18,6 @@ use std::thread;
 // ---- Constants & helpers ----------------------------------------------------
 const APP_NAME: &str = "Candela";
 const FROST: (u8, u8, u8, u8) = (0x3A, 0x40, 0x46, 0x80);
-const ACCENT: Color32 = Color32::from_rgb(82, 168, 255);
 
 static HAS_SEMI: AtomicBool = AtomicBool::new(false);
 
@@ -541,7 +540,7 @@ fn pixel_sort(rgba: &mut [u8], w: u32, strength: u8) {
     let (lo, hi) = [(5, 100), (60, 225), (150, 252)][strength.min(2) as usize];
     let luma = |p: &[u8; 4]| (p[0] as u32 * 54 + p[1] as u32 * 183 + p[2] as u32 * 19) >> 8;
     rgba.par_chunks_mut(w as usize * 4).for_each(|row| {
-        let mut px: Vec<[u8; 4]> = row.chunks_exact(4).map(|c| [c[0], c[1], c[2], c[3]]).collect();
+        let mut px: Vec<[u8; 4]> = row.chunks(4).map(|c| [c[0], c[1], c[2], c[3]]).collect();
         let inside = |p: &[u8; 4]| p[3] > 8 && (lo..hi).contains(&luma(p));
         for run in px.chunk_by_mut(|a, b| inside(a) == inside(b)) {
             if inside(&run[0]) {
@@ -814,6 +813,9 @@ fn dialog_button(ui: &mut egui::Ui, label: &str, r: Rect, primary: bool) -> bool
 }
 
 // ---- Background Worker & App State -----------------------------------------
+type ThumbMsg = (usize, ImageBuffer<Rgba<u8>, Vec<u8>>);
+
+#[allow(clippy::large_enum_variant)]
 enum WorkerMsg {
     Load(DynamicImage),
     Grade(Grade, bool), // true = quick draft while the mouse is held
@@ -834,7 +836,7 @@ struct EditorApp {
     tile_scale: f32,      // one-shot inputs for effect_tile
     tile_tilt: egui::Vec2,
     thumb_tx: Sender<(u8, u8)>,
-    thumb_rx: Receiver<(usize, ImageBuffer<Rgba<u8>, Vec<u8>>)>,
+    thumb_rx: Receiver<ThumbMsg>,
     fx_rect: Rect,
     logo: Option<TextureHandle>,
     filmstrip: Vec<FilmItem>,
@@ -842,6 +844,7 @@ struct EditorApp {
     full_res: Option<ImageBuffer<Rgba<u8>, Vec<u8>>>,
     orig_tex: Option<TextureHandle>,
     edit_tex: Option<TextureHandle>,
+    glass_tex: Option<TextureHandle>, // blurred, 2px transparent frame: frosted backing for every floating panel
     hist: ([u32; 64], [u32; 64], [u32; 64]),
 
     export_open: bool,
@@ -948,6 +951,7 @@ impl EditorApp {
             full_res: None,
             orig_tex: None,
             edit_tex: None,
+            glass_tex: None,
             hist: ([0; 64], [0; 64], [0; 64]),
             export_open: false,
             export_blur: None,
@@ -1065,40 +1069,59 @@ impl EditorApp {
         }
     }
 
+    /// Blurred photo behind a floating panel, clipped to where the two overlap. Draw the glass tint over it.
+    fn frost(&self, p: &Painter, r: Rect, radius: u8, alpha: f32) {
+        let Some(tex) = &self.glass_tex else { return };
+        let photo = self.photo_rect;
+        if !photo.is_positive() { return; }
+        let under = r.intersect(photo);
+        if !under.is_positive() { return; }
+        let [tw, th] = tex.size();
+        let (sw, sh) = ((tw - 4) as f32, (th - 4) as f32);
+        let uv = |q: Pos2| pos2(
+            (2.0 + (q.x - photo.left()) / photo.width() * sw) / tw as f32,
+            (2.0 + (q.y - photo.top()) / photo.height() * sh) / th as f32,
+        );
+        let round = |x: f32, y: f32| if (x == r.left() || x == r.right()) && (y == r.top() || y == r.bottom()) { radius } else { 0 };
+        let corners = egui::CornerRadius {
+            nw: round(under.left(), under.top()),
+            ne: round(under.right(), under.top()),
+            sw: round(under.left(), under.bottom()),
+            se: round(under.right(), under.bottom()),
+        };
+        let uvr = Rect::from_min_max(uv(under.min), uv(under.max));
+        p.add(Shape::Rect(egui::epaint::RectShape::filled(under, corners, Color32::WHITE.gamma_multiply(alpha)).with_texture(tex.id(), uvr)));
+    }
+
     /// A 4:3 effect thumbnail; the selection ring goes round the picture only.
     #[allow(clippy::too_many_arguments)]
     fn effect_tile(&mut self, p: &Painter, pic: Rect, effect: usize, level: usize, on: bool, hovered: bool, fade: f32) {
         let sc = std::mem::replace(&mut self.tile_scale, 1.0);
         let tilt = std::mem::replace(&mut self.tile_tilt, egui::Vec2::ZERO);
         let pic = Rect::from_center_size(pic.center(), pic.size() * sc);
-        p.rect_filled(pic, 0.0, rgba(0, 0, 0, 55).gamma_multiply(fade));
+        p.rect_filled(pic, 2.0, rgba(0, 0, 0, 55).gamma_multiply(fade));
         if hovered {
-            p.rect_filled(pic, 0.0, tint(16).gamma_multiply(fade));
+            p.rect_filled(pic, 2.0, tint(16).gamma_multiply(fade));
         }
         let key = effect * 3 + level;
         if let Some(tex) = &self.thumbs[key] {
-            let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
-            if tilt.length() < 0.002 {
-                p.image(tex.id(), pic, uv, Color32::WHITE.gamma_multiply(fade));
-            } else {
-                // card tilt: the edge nearer the pointer grows a touch, as if it leaned towards it
-                let k = 0.04;
-                let col = Color32::WHITE.gamma_multiply(fade);
-                let mut mesh = egui::Mesh::with_texture(tex.id());
-                for (sx, sy, u, v) in [(-1.0_f32, -1.0_f32, 0.0_f32, 0.0_f32), (1.0, -1.0, 1.0, 0.0), (1.0, 1.0, 1.0, 1.0), (-1.0, 1.0, 0.0, 1.0)] {
-                    let f = 1.0 + k * (sx * tilt.x + sy * tilt.y);
-                    let corner = pic.center() + vec2(sx * pic.width() * 0.5, sy * pic.height() * 0.5) * f;
-                    mesh.vertices.push(egui::epaint::Vertex { pos: corner, uv: pos2(u, v), color: col });
-                }
-                mesh.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
-                p.add(Shape::mesh(mesh));
+            // parallax: the frame stays put, the picture drifts inside it (a rounded rect keeps the edge anti-aliased)
+            let k = 0.045;
+            let tuv = Rect::from_min_max(
+                pos2(k + tilt.x * k, k + tilt.y * k),
+                pos2(1.0 - k + tilt.x * k, 1.0 - k + tilt.y * k),
+            );
+            p.add(Shape::Rect(egui::epaint::RectShape::filled(pic, 2.0, Color32::WHITE.gamma_multiply(fade)).with_texture(tex.id(), tuv)));
+            if on {
+                // the selection frame belongs to the card: it sits a little further back, so it drifts with the picture
+                let off = -tilt * k * pic.size() * 1.6;
+                let ring = pic.expand(3.5).translate(off);
+                p.rect_stroke(ring, 4.0, Stroke::new(2.5_f32, white(80).gamma_multiply(fade)), StrokeKind::Middle);
+                p.rect_stroke(ring.shrink(1.25), 3.0, Stroke::new(0.8_f32, white(60).gamma_multiply(fade)), StrokeKind::Middle);
             }
         } else if !self.thumb_asked[key] {
             self.thumb_asked[key] = true;
             let _ = self.thumb_tx.send((effect as u8, level as u8));
-        }
-        if on {
-            p.rect_stroke(pic.expand(2.0), 0.0, Stroke::new(1.5_f32, white(190).gamma_multiply(fade)), StrokeKind::Outside);
         }
     }
 
@@ -1377,6 +1400,21 @@ impl eframe::App for EditorApp {
                 tex.set(cimg, TextureOptions::LINEAR);
             }
             self.hist = compute_histogram(&graded);
+            // tiny blurred copy for the frosted panels, padded with transparency so nothing smears past the photo's edge
+            let k = 128.0 / w.max(h).max(1) as f32;
+            let small = imageops::thumbnail(&graded, ((w as f32 * k) as u32).max(1), ((h as f32 * k) as u32).max(1));
+            let soft = imageops::blur(&small, 3.0);
+            let (sw, sh) = (soft.width() as usize, soft.height() as usize);
+            let mut padded = vec![0u8; (sw + 4) * (sh + 4) * 4];
+            for y in 0..sh {
+                let dst = ((y + 2) * (sw + 4) + 2) * 4;
+                padded[dst..dst + sw * 4].copy_from_slice(&soft.as_raw()[y * sw * 4..(y + 1) * sw * 4]);
+            }
+            let gimg = ColorImage::from_rgba_unmultiplied([sw + 4, sh + 4], &padded);
+            match self.glass_tex {
+                Some(ref mut t) => t.set(gimg, TextureOptions::LINEAR),
+                None => self.glass_tex = Some(ctx.load_texture("glass", gimg, TextureOptions::LINEAR)),
+            }
         }
 
         let ease = 1.0 - (-ctx.input(|i| i.stable_dt.min(0.05)) * 14.0).exp();
@@ -1519,6 +1557,7 @@ impl eframe::App for EditorApp {
             // ---- 3. Inspector glass -------------------------------------------------------
             let shadow = egui::epaint::Shadow { offset: [0, 8], blur: 28, spread: 0, color: rgba(0, 0, 0, 36) };
             paint.add(shadow.as_shape(panel_rect, 12.0));
+            self.frost(&paint, panel_rect, 12, 1.0);
             paint.rect_filled(panel_rect, 12.0, glass_panel);
 
             // ---- 4. Top bar (three clusters with real breathing room) --------------------
@@ -1538,6 +1577,7 @@ impl eframe::App for EditorApp {
                 }
             }
             paint.add(shadow.as_shape(bar_rect, 12.0));
+            self.frost(&paint, bar_rect, 12, 1.0);
             paint.rect_filled(bar_rect, 12.0, glass_bar);
             let cy = bar_rect.center().y;
             let pad = 14.0;
@@ -2097,8 +2137,9 @@ impl eframe::App for EditorApp {
 
             // ---- 7. Auto-hiding filmstrip with + import button ------------------------------
             let n = self.filmstrip.len();
-            let strip_h = 70.0;
-            let cell = vec2(78.0, 44.0); // 16:9
+            let strip_h = 78.0;
+            let cell_h = 50.0;
+            let cell = vec2((cell_h * 16.0 / 9.0).round(), cell_h); // 16:9
             let cell_pitch = cell.x + 10.0;
             let content_w = (n + 1) as f32 * cell_pitch - 10.0;
             let strip_w = (stage_w * 0.647).clamp(340.0, 760.0).min(stage_w);
@@ -2131,6 +2172,7 @@ impl eframe::App for EditorApp {
                 let sr = strip_final.translate(vec2(0.0, slide));
                 let interactive = t > 0.7;
 
+                self.frost(&paint, sr, 14, t);
                 paint.rect_filled(sr, 14.0, glass_bar.gamma_multiply(t));
 
                 let inner = sr.shrink2(vec2(12.0, 0.0));
@@ -2235,6 +2277,7 @@ impl eframe::App for EditorApp {
             }
             if t > 0.01 {
                 let fr = fx_final.translate(vec2((t - 1.0) * 120.0, 0.0));
+                self.frost(&paint, fr, 16, t);
                 paint.rect_filled(fr, 16.0, glass_bar.gamma_multiply(t));
                 // sparkle icon
                 let c = pos2(fr.left() + 25.0, fr.top() + 22.0);
@@ -2293,7 +2336,7 @@ impl eframe::App for EditorApp {
                             // carousel feel: whatever sits mid-list is biggest and brightest, rows fall away either side
                             let dn = ((row.center().y - list.center().y).abs() / (pitch * 1.6)).min(1.0);
                             let focus = 1.0 - dn * dn * (3.0 - 2.0 * dn);
-                            let hov = ui.ctx().animate_bool_with_time(egui::Id::new(("fx_hov", i)), resp.hovered(), 0.16);
+                            let hov = ui.ctx().animate_bool_with_time(egui::Id::new(("fx_hov", i)), resp.hovered() || (kb_now && self.fx_cursor == i), 0.16);
                             let hov = hov * hov * (3.0 - 2.0 * hov);
                             let mut tilt = vec2(0.0, 0.0);
                             if let Some(mp) = ui.ctx().input(|i| i.pointer.hover_pos()) {
@@ -2307,10 +2350,7 @@ impl eframe::App for EditorApp {
                             self.tile_tilt = tilt;
                             let dim = 0.62 + 0.38 * focus;
                             self.effect_tile(&p, pic, i, 1, on, resp.hovered(), dim);
-                            if kb_now && self.fx_cursor == i && !on {
-                                p.rect_stroke(pic.expand(2.0), 0.0, Stroke::new(1.0_f32, white(110)), StrokeKind::Outside);
-                            }
-                            p.text(pos2(row.center().x, row.top() + 69.0), Align2::CENTER_CENTER, *name, sans(11.0), white(if on { 255 } else { 200 }).gamma_multiply(dim));
+                            p.text(pos2(row.center().x, row.top() + 69.0), Align2::CENTER_CENTER, *name, if on { semibold(11.0) } else { sans(11.0) }, white(if on { 255 } else { 190 }).gamma_multiply(dim));
                         }
                     });
                 self.fx_offset = scrolled.state.offset.y;
@@ -2328,6 +2368,7 @@ impl eframe::App for EditorApp {
                 let sub_h = 3.0 * pitch + 46.0;
                 let sub_top = (fx_final.center().y - sub_h * 0.5).clamp(area.top() + 8.0, (area.bottom() - sub_h - 8.0).max(area.top() + 8.0));
                 let sr = Rect::from_min_size(pos2(fx_final.right() + 8.0 - (1.0 - slide) * 22.0, sub_top), vec2(108.0, sub_h));
+                self.frost(&paint, sr, 16, fade);
                 paint.rect_filled(sr, 16.0, glass_bar.gamma_multiply(fade));
                 paint.text(pos2(sr.center().x, sr.top() + 20.0), Align2::CENTER_CENTER, EFFECTS[e], semibold(12.0), white(240).gamma_multiply(fade));
                 for level in 0..3usize {
@@ -2348,7 +2389,7 @@ impl eframe::App for EditorApp {
                     let hov = ctx.animate_bool_with_time(egui::Id::new(("sub_hov", level)), hovered, 0.16);
                     self.tile_scale = 1.0 + 0.07 * hov * hov * (3.0 - 2.0 * hov);
                     self.effect_tile(&paint, pic, e, level, on, hovered, fade);
-                    paint.text(pos2(row.center().x, row.top() + 69.0), Align2::CENTER_CENTER, variant_label(e, level), sans(10.0), white(if on { 255 } else { 200 }).gamma_multiply(fade));
+                    paint.text(pos2(row.center().x, row.top() + 69.0), Align2::CENTER_CENTER, variant_label(e, level), if on { semibold(10.0) } else { sans(10.0) }, white(if on { 255 } else { 190 }).gamma_multiply(fade));
                 }
             }
 
