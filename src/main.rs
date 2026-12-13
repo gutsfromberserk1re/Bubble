@@ -159,17 +159,19 @@ fn curl_arrow(p: &Painter, c: Pos2, flip: bool, col: Color32) {
     arrow_head(p, at(-5.5, -1.0), vec2(-sx, 0.0), 3.6, col);
 }
 
-/// Reset: nearly-closed circle with a tangent arrowhead, turning anticlockwise.
+/// Reset: an open circle with a solid arrowhead, turning anticlockwise.
 fn reset_icon(p: &Painter, c: Pos2, col: Color32) {
-    let r = 5.0_f32;
+    let r = 5.2_f32;
     let at = |deg: f32| {
         let a = deg.to_radians();
         c + vec2(a.cos(), a.sin()) * r
     };
-    let end = 50.0_f32;
-    round_line(p, (0..=26).map(|i| at(-50.0 - i as f32 / 26.0 * 260.0)).collect(), col);
-    let a = end.to_radians();
-    arrow_head(p, at(end), vec2(a.sin(), -a.cos()), 3.4, col);
+    round_line(p, (0..=28).map(|i| at(-120.0 - i as f32 / 28.0 * 285.0)).collect(), col);
+    let a = (-50.0_f32).to_radians();
+    let dir = vec2(a.sin(), -a.cos());
+    let n = vec2(-dir.y, dir.x);
+    let base = at(-50.0) + dir * 0.6;
+    p.add(Shape::convex_polygon(vec![base + dir * 3.4, base + n * 2.9, base - n * 2.9], col, Stroke::NONE));
 }
 
 fn folder_icon(p: &Painter, c: Pos2, col: Color32) {
@@ -474,11 +476,12 @@ struct FilmItem {
     crop: CropRect,
 }
 
-const EFFECTS: [&str; 29] = [
+const EFFECTS: [&str; 39] = [
     "None", "Mono", "Sepia", "Invert", "Poster", "Grain", "Pixel", "Blur", "Glow", "Chroma",
     "Halation", "CRT", "Fisheye", "Cross Process", "Datamosh", "RGB Split", "Film Burn", "Glitch",
     "Kaleidoscope", "Prism", "Pixel Sort", "Orton", "Infrared", "ASCII Art", "Ink", "Halftone",
-    "Newsprint", "Silver Gelatin", "CRT Mod",
+    "Newsprint", "Silver Gelatin", "CRT Mod", "Line Raster", "Stipple", "Neon Edge", "Dither", "Thermal",
+    "Duotone", "Tilt Shift", "Crystallize", "Warp", "Emboss",
 ];
 const PIXEL_SORT: u8 = 20;
 
@@ -512,6 +515,16 @@ fn variant_names(effect: usize) -> Option<[&'static str; 3]> {
         26 => ["Fine Print", "Newsprint", "Red Print"],
         27 => ["Soft Silver", "Silver Gelatin", "Hard Silver"],
         28 => ["Wobble Mod", "Rainbow Mod", "Rolling Mod"],
+        29 => ["Phosphor Lines", "Engraving", "Hatch Lines"],
+        30 => ["Fine Stipple", "Stipple", "Dust Fade"],
+        31 => ["Violet Neon", "Cyan Neon", "Hot Neon"],
+        32 => ["Mono Dither", "Game Boy", "Amber Dither"],
+        33 => ["Rainbow Thermal", "Iron Thermal", "Arctic Thermal"],
+        34 => ["Teal Orange", "Vaporwave", "Cobalt Gold"],
+        35 => ["Tilt Shift", "Vertical Tilt", "Iris Blur"],
+        36 => ["Crystallize", "Stained Glass", "Facets"],
+        37 => ["Swirl", "Ripple", "Waves"],
+        38 => ["Emboss", "Color Relief", "Metal Relief"],
         _ => return None,
     })
 }
@@ -544,6 +557,8 @@ fn apply_grade(src: &ImageBuffer<Rgba<u8>, Vec<u8>>, g: &Grade) -> ImageBuffer<R
     let (w, h) = src.dimensions();
     let mut out = vec![0u8; (w * h * 4) as usize];
     let src_raw = src.as_raw();
+    // nothing but an effect asked for: skip the per-pixel grade entirely
+    let identity = Grade { effect: 0, strength: 1, ..*g } == Grade::default();
 
     let exp_mult = g.exposure.exp2();
     let contrast_mult = 1.0 + (g.contrast / 100.0) * 0.65;
@@ -574,6 +589,9 @@ fn apply_grade(src: &ImageBuffer<Rgba<u8>, Vec<u8>>, g: &Grade) -> ImageBuffer<R
         [(r - l) * k, (gr - l) * k, (b - l) * k]
     });
 
+    if identity {
+        out.copy_from_slice(src_raw);
+    } else {
     out.par_chunks_mut((w * 4) as usize)
         .enumerate()
         .for_each(|(y, row)| {
@@ -687,6 +705,7 @@ fn apply_grade(src: &ImageBuffer<Rgba<u8>, Vec<u8>>, g: &Grade) -> ImageBuffer<R
                 row[dst + 3] = a;
             }
         });
+    }
 
     if g.effect == PIXEL_SORT {
         pixel_sort(&mut out, w, g.strength);
@@ -807,6 +826,11 @@ struct EditorApp {
     thumb_asked: [bool; EFFECTS.len() * 3],
     fx_sub: Option<u8>,   // effect whose variants are showing
     fx_sub_shown: u8,     // kept while the substrip fades out
+    fx_cursor: usize,     // keyboard highlight in the effects list
+    fx_kb_until: f64,     // keeps the list open after an arrow key
+    fx_anim: bool,        // list is gliding to the cursor
+    fx_off_anim: f32,
+    fx_offset: f32,
     thumb_tx: Sender<(u8, u8)>,
     thumb_rx: Receiver<(usize, ImageBuffer<Rgba<u8>, Vec<u8>>)>,
     fx_rect: Rect,
@@ -904,6 +928,11 @@ impl EditorApp {
             thumb_asked: [false; EFFECTS.len() * 3],
             fx_sub: None,
             fx_sub_shown: 0,
+            fx_cursor: 0,
+            fx_kb_until: 0.0,
+            fx_anim: false,
+            fx_off_anim: 0.0,
+            fx_offset: 0.0,
             thumb_tx,
             thumb_rx,
             fx_rect: Rect::NOTHING,
@@ -1035,6 +1064,10 @@ impl EditorApp {
     /// A 4:3 effect thumbnail; the selection ring goes round the picture only.
     #[allow(clippy::too_many_arguments)]
     fn effect_tile(&mut self, p: &Painter, pic: Rect, effect: usize, level: usize, on: bool, hovered: bool, fade: f32) {
+        // the chosen tile swells a little, eased in and out
+        let g = p.ctx().animate_bool_with_time(egui::Id::new(("fx_grow", effect, level)), on, 0.18);
+        let g = g * g * (3.0 - 2.0 * g);
+        let pic = Rect::from_center_size(pic.center(), pic.size() * (1.0 + 0.1 * g));
         p.rect_filled(pic, 0.0, rgba(0, 0, 0, 55).gamma_multiply(fade));
         if hovered {
             p.rect_filled(pic, 0.0, tint(16).gamma_multiply(fade));
@@ -1347,8 +1380,39 @@ impl eframe::App for EditorApp {
             ctx.request_repaint();
         }
 
+        let was_crop = self.crop_mode;
         if self.crop_mode && ctx.input(|i| i.key_pressed(Key::Enter) || i.key_pressed(Key::Escape)) {
             self.crop_mode = false;
+        }
+        // arrows: up / down walk the effects, Enter applies, left / right change photo
+        if !self.export_open && !was_crop {
+            let now = ctx.input(|i| i.time);
+            let kb_on = now < self.fx_kb_until;
+            let (up, down, left, right, enter) = ctx.input(|i| {
+                (i.key_pressed(Key::ArrowUp), i.key_pressed(Key::ArrowDown), i.key_pressed(Key::ArrowLeft), i.key_pressed(Key::ArrowRight), i.key_pressed(Key::Enter))
+            });
+            if up || down {
+                let base = if kb_on { self.fx_cursor } else { self.grade.effect as usize };
+                self.fx_cursor = if up { base.saturating_sub(1) } else { (base + 1).min(EFFECTS.len() - 1) };
+                if !self.fx_anim { self.fx_off_anim = self.fx_offset; }
+                self.fx_anim = true;
+                self.fx_kb_until = now + 2.5;
+            } else if enter && kb_on && self.active_idx.is_some() {
+                let e = self.fx_cursor as u8;
+                if self.grade.effect != e || self.grade.strength != 1 {
+                    self.history.push((self.grade, self.crop));
+                    self.grade.effect = e;
+                    self.grade.strength = 1;
+                }
+                self.fx_kb_until = now + 2.5;
+            }
+            if (left || right) && !self.filmstrip.is_empty() {
+                let cur = self.active_idx.unwrap_or(0);
+                let next = if right { (cur + 1).min(self.filmstrip.len() - 1) } else { cur.saturating_sub(1) };
+                if next != cur || self.active_idx.is_none() {
+                    self.select_film(next, ctx);
+                }
+            }
         }
         if ctx.input(|i| i.key_pressed(Key::Z) && i.modifiers.command && i.modifiers.shift) {
             self.redo();
@@ -1696,6 +1760,15 @@ impl eframe::App for EditorApp {
                         ui.painter().text(pos2(hr2.left(), hr2.center().y), Align2::LEFT_CENTER, "HSL", sans(11.0), white(225));
                         for (idx, &col) in HSL_COLORS.iter().enumerate() {
                             let c = pos2(hr2.left() + (62.0 + 20.1 * idx as f32) * k2, hr2.center().y);
+                            if hresp.double_clicked() {
+                                if let Some(pp) = hresp.interact_pointer_pos() {
+                                    if (pp - c).length() < 10.0 {
+                                        self.history.push((self.grade, self.crop));
+                                        self.grade.hsl[idx] = [0.0; 3];
+                                        self.selected_hsl = idx;
+                                    }
+                                }
+                            }
                             if hresp.clicked() {
                                 if let Some(pp) = hresp.interact_pointer_pos() {
                                     if (pp - c).length() < 10.0 {
@@ -1730,15 +1803,14 @@ impl eframe::App for EditorApp {
                     collapse(ui, "wheels", self.open_wheels, |ui| {
                         let wfull = ui.available_width();
                         let (top, _) = ui.allocate_exact_size(vec2(wfull, 22.0), Sense::hover());
-                        let reset_r = Rect::from_min_max(pos2(top.right() - 66.0, top.top()), top.max);
+                        let reset_r = Rect::from_min_max(pos2(top.right() - 26.0, top.top()), top.max);
                         let reset = ui.interact(reset_r, egui::Id::new("wheel_reset"), Sense::click());
                         let dirty = self.grade.wheels != [[0.0; 2]; 3];
                         if reset.hovered() && dirty { ui.ctx().set_cursor_icon(CursorIcon::PointingHand); }
                         let ht = hv(ui.ctx(), "wheel_reset", reset.hovered() && dirty);
                         ui.painter().rect_filled(reset_r, 7.0, tint(lerp_a(0, 24, ht)));
                         let col = white(if !dirty { 70 } else { lerp_a(180, 250, ht) });
-                        reset_icon(ui.painter(), pos2(reset_r.left() + 13.0, reset_r.center().y), col);
-                        ui.painter().text(pos2(reset_r.right() - 9.0, reset_r.center().y), Align2::RIGHT_CENTER, "Reset", semibold(11.0), col);
+                        reset_icon(ui.painter(), reset_r.center(), col);
                         if reset.clicked() && self.grade.wheels != [[0.0; 2]; 3] {
                             self.history.push((self.grade, self.crop));
                             self.grade.wheels = [[0.0; 2]; 3];
@@ -2124,7 +2196,9 @@ impl eframe::App for EditorApp {
                 pos2(area.left(), fx_final.top()),
                 pos2(if was_open { fx_final.right() + if self.fx_sub.is_some() { 140.0 } else { 12.0 } } else { area.left() + 56.0 }, fx_final.bottom()),
             );
-            let want = ctx.input(|i| i.pointer.hover_pos()).is_some_and(|p| zone.contains(p));
+            let kb_now = ctx.input(|i| i.time) < self.fx_kb_until;
+            if kb_now { ctx.request_repaint_after(std::time::Duration::from_millis(120)); }
+            let want = kb_now || ctx.input(|i| i.pointer.hover_pos()).is_some_and(|p| zone.contains(p));
             self.fx_rect = if want { zone } else { Rect::NOTHING };
             if !want || ctx.input(|i| i.key_pressed(Key::Escape)) {
                 self.fx_sub = None;
@@ -2154,8 +2228,21 @@ impl eframe::App for EditorApp {
                 let mut child = ui.new_child(egui::UiBuilder::new().id_salt("fx_list").max_rect(list));
                 child.set_clip_rect(list);
                 child.set_opacity(t);
-                egui::ScrollArea::vertical()
-                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                // a wheel scroll over the list takes over from the keyboard glide
+                if ctx.input(|i| i.smooth_scroll_delta.y != 0.0) && ctx.input(|i| i.pointer.hover_pos()).is_some_and(|p| list.contains(p)) {
+                    self.fx_anim = false;
+                }
+                let mut area_fx = egui::ScrollArea::vertical()
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden);
+                if self.fx_anim {
+                    let max_off = (EFFECTS.len() as f32 * pitch - list.height()).max(0.0);
+                    let target = (self.fx_cursor as f32 * pitch + pitch * 0.5 - list.height() * 0.5).clamp(0.0, max_off);
+                    let k = 1.0 - (-ctx.input(|i| i.stable_dt.min(0.05)) * 14.0).exp();
+                    self.fx_off_anim += (target - self.fx_off_anim) * k;
+                    area_fx = area_fx.vertical_scroll_offset(self.fx_off_anim);
+                    if (target - self.fx_off_anim).abs() < 0.5 { self.fx_anim = false; } else { ctx.request_repaint(); }
+                }
+                let scrolled = area_fx
                     .show(&mut child, |ui| {
                         ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
                         for (i, name) in EFFECTS.iter().enumerate() {
@@ -2180,9 +2267,13 @@ impl eframe::App for EditorApp {
                             let on = self.grade.effect == i as u8;
                             let p = ui.painter().clone();
                             self.effect_tile(&p, pic, i, 1, on, resp.hovered(), 1.0);
+                            if kb_now && self.fx_cursor == i && !on {
+                                p.rect_stroke(pic.expand(2.0), 0.0, Stroke::new(1.0_f32, white(110)), StrokeKind::Outside);
+                            }
                             p.text(pos2(row.center().x, row.top() + 80.0), Align2::CENTER_CENTER, *name, sans(11.0), white(if on { 255 } else { 200 }));
                         }
                     });
+                self.fx_offset = scrolled.state.offset.y;
             }
 
             // ---- right-click substrip: three strengths of one effect

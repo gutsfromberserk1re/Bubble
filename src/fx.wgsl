@@ -16,8 +16,8 @@ fn luma(c: vec3<f32>) -> f32 { return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
 fn disc(x: i32, y: i32, radius: f32, bright: bool) -> vec3<f32> {
     var sum = vec3<f32>(0.0);
     var total = 0.0;
-    for (var i = 0; i < 96; i++) {
-        let t = sqrt((f32(i) + 0.5) / 96.0);
+    for (var i = 0; i < 64; i++) {
+        let t = sqrt((f32(i) + 0.5) / 64.0);
         let a = f32(i) * 2.399963;
         let s = px(x + i32(round(cos(a) * t * radius)), y + i32(round(sin(a) * t * radius)));
         let g = exp(-2.5 * t * t);
@@ -56,6 +56,33 @@ fn dot_screen(x: i32, y: i32, cell: f32, angle: f32, amount: f32) -> f32 {
     let d = length(fract(q) - 0.5);
     let r = sqrt(clamp(amount, 0.0, 1.0)) * 0.72;
     return clamp((r - d) * cell + 0.5, 0.0, 1.0);
+}
+
+fn sobel(x: i32, y: i32, d: i32) -> f32 {
+    let tl = lum_at(x - d, y - d); let tr = lum_at(x + d, y - d);
+    let bl = lum_at(x - d, y + d); let br = lum_at(x + d, y + d);
+    let gx = tr + br + 2.0 * lum_at(x + d, y) - tl - bl - 2.0 * lum_at(x - d, y);
+    let gy = bl + br + 2.0 * lum_at(x, y + d) - tl - tr - 2.0 * lum_at(x, y - d);
+    return sqrt(gx * gx + gy * gy);
+}
+fn bilin(q: vec2<f32>) -> vec4<f32> {
+    let size = vec2<f32>(f32(p.w), f32(p.h));
+    let f = q * size - 0.5;
+    let i = vec2<i32>(floor(f));
+    let t = f - floor(f);
+    return mix(mix(px(i.x, i.y), px(i.x + 1, i.y), t.x), mix(px(i.x, i.y + 1), px(i.x + 1, i.y + 1), t.x), t.y);
+}
+fn ramp3(t: f32, a: vec3<f32>, b: vec3<f32>, c: vec3<f32>) -> vec3<f32> {
+    let u = clamp(t, 0.0, 1.0) * 2.0;
+    if (u < 1.0) { return mix(a, b, u); }
+    return mix(b, c, u - 1.0);
+}
+fn ramp5(t: f32, a: vec3<f32>, b: vec3<f32>, c: vec3<f32>, d: vec3<f32>, e: vec3<f32>) -> vec3<f32> {
+    let u = clamp(t, 0.0, 1.0) * 4.0;
+    if (u < 1.0) { return mix(a, b, u); }
+    if (u < 2.0) { return mix(b, c, u - 1.0); }
+    if (u < 3.0) { return mix(c, d, u - 2.0); }
+    return mix(d, e, u - 3.0);
 }
 
 @compute @workgroup_size(8, 8)
@@ -422,6 +449,167 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
             }
             let m = px(x + i32(wob), y);
             c = vec4<f32>((m.rgb * (1.0 + carrier) + streak) * hum, m.a);
+        }
+        // line raster: phosphor lines, engraving, diagonal hatch
+        case 29u: {
+            let l = clamp(luma(c.rgb), 0.0, 1.0);
+            let pitch = max(f32(long) / 150.0, 3.0);
+            var coord = f32(x);
+            if (s == 1u) { coord = f32(y); }
+            if (s == 2u) { coord = (f32(x) + f32(y)) * 0.7071; }
+            let dist = abs(fract(coord / pitch) - 0.5) * 2.0;
+            var wid = l;
+            if (s != 0u) { wid = 1.0 - l; }
+            let aa = 3.0 / pitch;
+            var on = 1.0 - smoothstep(wid - aa, wid + aa, dist);
+            if (s == 2u && l < 0.4) {
+                let d2 = abs(fract((f32(x) - f32(y)) * 0.7071 / pitch) - 0.5) * 2.0;
+                on = max(on, 1.0 - smoothstep(0.6 - l - aa, 0.6 - l + aa, d2));
+            }
+            if (s == 0u) {
+                c = vec4<f32>(mix(vec3<f32>(0.0, 0.03, 0.03), vec3<f32>(0.1, 1.0, 0.8) * (0.3 + 0.85 * l), on), c.a);
+            } else if (s == 1u) {
+                c = vec4<f32>(mix(vec3<f32>(0.94, 0.92, 0.86), vec3<f32>(0.08, 0.07, 0.07), on), c.a);
+            } else {
+                c = vec4<f32>(mix(vec3<f32>(0.95, 0.93, 0.88), vec3<f32>(0.1, 0.09, 0.2), on), c.a);
+            }
+        }
+        // stipple: fine dots, classic, dissolving towards the edges
+        case 30u: {
+            var cells = array<u32, 3>(1500u, 800u, 800u);
+            let cell = max(long / cells[s], 1u);
+            var l = smoothstep(0.12, 0.88, luma(c.rgb));
+            if (s == 2u) { l = clamp(l + 0.8 * smoothstep(0.25, 0.75, length(uv - 0.5) * 1.4), 0.0, 1.0); }
+            let n = hash(id.x / cell, id.y / cell);
+            var paper = vec3<f32>(0.80, 0.85, 0.88);
+            if (s == 1u) { paper = vec3<f32>(0.95, 0.93, 0.87); }
+            c = vec4<f32>(mix(paper, vec3<f32>(0.03, 0.03, 0.04), step(l, n)), c.a);
+        }
+        // neon edge: glowing outlines over a dimmed mono photo
+        case 31u: {
+            let d1 = i32(max(long / 900u, 1u));
+            let e1 = smoothstep(0.1, 0.6, sobel(x, y, d1));
+            let e2 = smoothstep(0.05, 0.5, sobel(x, y, d1 * 4));
+            var glow = vec3<f32>(0.75, 0.25, 1.0);
+            if (s == 1u) { glow = vec3<f32>(0.1, 0.9, 1.0); }
+            if (s == 2u) { glow = vec3<f32>(1.0, 0.3, 0.45); }
+            let e = e1 + 0.5 * e2;
+            c = vec4<f32>(vec3<f32>(luma(c.rgb)) * 0.5 + glow * e * 1.1 + vec3<f32>(e1 * e1 * 0.35), c.a);
+        }
+        // ordered dither: 1-bit, Game Boy, amber
+        case 32u: {
+            let cell = max(long / 420u, 1u);
+            let m = px(i32(id.x / cell * cell), i32(id.y / cell * cell));
+            var bayer = array<f32, 16>(0.0, 8.0, 2.0, 10.0, 12.0, 4.0, 14.0, 6.0, 3.0, 11.0, 1.0, 9.0, 15.0, 7.0, 13.0, 5.0);
+            let b = (bayer[(id.y / cell % 4u) * 4u + (id.x / cell % 4u)] + 0.5) / 16.0;
+            let l = luma(m.rgb);
+            if (s == 0u) {
+                c = vec4<f32>(vec3<f32>(step(b, l)), m.a);
+            } else {
+                var pal = array<vec3<f32>, 8>(
+                    vec3<f32>(0.059, 0.22, 0.059), vec3<f32>(0.188, 0.384, 0.188), vec3<f32>(0.545, 0.675, 0.059), vec3<f32>(0.608, 0.737, 0.059),
+                    vec3<f32>(0.05, 0.02, 0.0), vec3<f32>(0.35, 0.15, 0.0), vec3<f32>(0.8, 0.45, 0.05), vec3<f32>(1.0, 0.75, 0.2));
+                let q = u32(clamp(l + (b - 0.5) * 0.34, 0.0, 0.999) * 4.0);
+                c = vec4<f32>(pal[q + (s - 1u) * 4u], m.a);
+            }
+        }
+        // thermal camera: rainbow, iron, arctic
+        case 33u: {
+            let t = clamp((luma(c.rgb) - 0.05) * 1.1, 0.0, 1.0);
+            var col = vec3<f32>(0.0);
+            if (s == 0u) {
+                col = ramp5(t, vec3<f32>(0.0, 0.0, 0.5), vec3<f32>(0.0, 0.6, 1.0), vec3<f32>(0.1, 0.9, 0.2), vec3<f32>(1.0, 0.9, 0.0), vec3<f32>(1.0, 0.1, 0.0));
+            } else if (s == 1u) {
+                col = ramp5(t, vec3<f32>(0.0, 0.0, 0.05), vec3<f32>(0.35, 0.0, 0.5), vec3<f32>(0.85, 0.1, 0.15), vec3<f32>(1.0, 0.65, 0.05), vec3<f32>(1.0, 1.0, 0.85));
+            } else {
+                col = ramp5(t, vec3<f32>(0.0, 0.0, 0.08), vec3<f32>(0.1, 0.2, 0.6), vec3<f32>(0.2, 0.7, 0.9), vec3<f32>(0.7, 0.95, 1.0), vec3<f32>(1.0, 1.0, 1.0));
+            }
+            c = vec4<f32>(col, c.a);
+        }
+        // duotone gradient maps
+        case 34u: {
+            let t = smoothstep(0.02, 0.98, luma(c.rgb));
+            var col = vec3<f32>(0.0);
+            if (s == 0u) {
+                col = ramp3(t, vec3<f32>(0.01, 0.07, 0.12), vec3<f32>(0.25, 0.45, 0.5), vec3<f32>(1.0, 0.72, 0.4));
+            } else if (s == 1u) {
+                col = ramp3(t, vec3<f32>(0.1, 0.0, 0.25), vec3<f32>(0.8, 0.2, 0.7), vec3<f32>(0.3, 0.95, 1.0));
+            } else {
+                col = ramp3(t, vec3<f32>(0.0, 0.02, 0.12), vec3<f32>(0.1, 0.25, 0.75), vec3<f32>(1.0, 0.82, 0.3));
+            }
+            c = vec4<f32>(col, c.a);
+        }
+        // tilt shift: horizontal band, vertical band, iris
+        case 35u: {
+            let q = uv - 0.5;
+            var dist = abs(q.y);
+            if (s == 1u) { dist = abs(q.x); }
+            if (s == 2u) { dist = length(q) * 0.9; }
+            let rad = f32(long) / 55.0 * smoothstep(0.12, 0.42, dist);
+            if (rad > 0.8) {
+                c = vec4<f32>(disc(x, y, rad, false), c.a);
+            }
+            if (s == 0u) {
+                let l = luma(c.rgb);
+                c = vec4<f32>(vec3<f32>(l) + (c.rgb - l) * 1.25, c.a);
+            }
+        }
+        // crystallize: voronoi cells, stained glass, big facets
+        case 36u: {
+            var divs = array<f32, 3>(44.0, 26.0, 14.0);
+            let cs = f32(long) / divs[s];
+            let g = vec2<f32>(f32(x), f32(y)) / cs;
+            let gi = vec2<i32>(floor(g));
+            var d1 = 10.0;
+            var d2 = 10.0;
+            var best = g;
+            for (var j = -1; j <= 1; j++) {
+                for (var i = -1; i <= 1; i++) {
+                    let cell = gi + vec2<i32>(i, j);
+                    let cu = vec2<u32>(vec2<i32>(cell.x + 64, cell.y + 64));
+                    let pt = vec2<f32>(cell) + vec2<f32>(hash(cu.x, cu.y), hash(cu.y + 91u, cu.x + 17u));
+                    let d = distance(g, pt);
+                    if (d < d1) { d2 = d1; d1 = d; best = pt; } else if (d < d2) { d2 = d; }
+                }
+            }
+            var m = px(i32(best.x * cs), i32(best.y * cs));
+            if (s == 1u) { m = vec4<f32>(m.rgb * mix(0.12, 1.0, smoothstep(0.0, 0.1, d2 - d1)), m.a); }
+            if (s == 2u) {
+                let sh = (hash(u32(best.x * 100.0), u32(best.y * 100.0)) - 0.5) * 0.35;
+                m = vec4<f32>(m.rgb * (1.0 + sh), m.a);
+            }
+            c = m;
+        }
+        // warp: swirl, ripple, waves
+        case 37u: {
+            let size = vec2<f32>(f32(p.w), f32(p.h));
+            let half_min = 0.5 * min(size.x, size.y);
+            let d = (uv - 0.5) * size / half_min;
+            let r = length(d);
+            var q = uv;
+            if (s == 0u) {
+                let a = 3.2 * pow(max(1.0 - r, 0.0), 2.0);
+                let rd = vec2<f32>(d.x * cos(a) - d.y * sin(a), d.x * sin(a) + d.y * cos(a));
+                q = 0.5 + rd * half_min / size;
+            } else if (s == 1u) {
+                q = uv + d / max(r, 0.0001) * sin(r * 30.0) * 0.007;
+            } else {
+                q = uv + vec2<f32>(sin(uv.y * 18.0) * 0.012, sin(uv.x * 14.0) * 0.008);
+            }
+            c = bilin(q);
+        }
+        // emboss: grey relief, colour relief, metal
+        case 38u: {
+            let d = i32(max(long / 900u, 1u));
+            let diff = lum_at(x - d, y - d) - lum_at(x + d, y + d);
+            if (s == 0u) {
+                c = vec4<f32>(vec3<f32>(clamp(0.5 + diff * 2.5, 0.0, 1.0)), c.a);
+            } else if (s == 1u) {
+                c = vec4<f32>(c.rgb * clamp(1.0 + diff * 2.5, 0.2, 2.0), c.a);
+            } else {
+                let v = clamp(0.5 + diff * 4.0 + (luma(c.rgb) - 0.5) * 0.3, 0.0, 1.0);
+                c = vec4<f32>(vec3<f32>(v * v * (3.0 - 2.0 * v)) * vec3<f32>(0.92, 0.95, 1.05), c.a);
+            }
         }
         default: {}
     }
