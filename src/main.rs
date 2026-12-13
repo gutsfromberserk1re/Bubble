@@ -831,6 +831,8 @@ struct EditorApp {
     fx_anim: bool,        // list is gliding to the cursor
     fx_off_anim: f32,
     fx_offset: f32,
+    tile_scale: f32,      // one-shot inputs for effect_tile
+    tile_tilt: egui::Vec2,
     thumb_tx: Sender<(u8, u8)>,
     thumb_rx: Receiver<(usize, ImageBuffer<Rgba<u8>, Vec<u8>>)>,
     fx_rect: Rect,
@@ -933,6 +935,8 @@ impl EditorApp {
             fx_anim: false,
             fx_off_anim: 0.0,
             fx_offset: 0.0,
+            tile_scale: 1.0,
+            tile_tilt: egui::Vec2::ZERO,
             thumb_tx,
             thumb_rx,
             fx_rect: Rect::NOTHING,
@@ -1064,10 +1068,9 @@ impl EditorApp {
     /// A 4:3 effect thumbnail; the selection ring goes round the picture only.
     #[allow(clippy::too_many_arguments)]
     fn effect_tile(&mut self, p: &Painter, pic: Rect, effect: usize, level: usize, on: bool, hovered: bool, fade: f32) {
-        // the chosen tile swells a little, eased in and out
-        let g = p.ctx().animate_bool_with_time(egui::Id::new(("fx_grow", effect, level)), on, 0.18);
-        let g = g * g * (3.0 - 2.0 * g);
-        let pic = Rect::from_center_size(pic.center(), pic.size() * (1.0 + 0.1 * g));
+        let sc = std::mem::replace(&mut self.tile_scale, 1.0);
+        let tilt = std::mem::replace(&mut self.tile_tilt, egui::Vec2::ZERO);
+        let pic = Rect::from_center_size(pic.center(), pic.size() * sc);
         p.rect_filled(pic, 0.0, rgba(0, 0, 0, 55).gamma_multiply(fade));
         if hovered {
             p.rect_filled(pic, 0.0, tint(16).gamma_multiply(fade));
@@ -1075,7 +1078,21 @@ impl EditorApp {
         let key = effect * 3 + level;
         if let Some(tex) = &self.thumbs[key] {
             let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
-            p.image(tex.id(), pic, uv, Color32::WHITE.gamma_multiply(fade));
+            if tilt.length() < 0.002 {
+                p.image(tex.id(), pic, uv, Color32::WHITE.gamma_multiply(fade));
+            } else {
+                // card tilt: the edge nearer the pointer grows a touch, as if it leaned towards it
+                let k = 0.04;
+                let col = Color32::WHITE.gamma_multiply(fade);
+                let mut mesh = egui::Mesh::with_texture(tex.id());
+                for (sx, sy, u, v) in [(-1.0_f32, -1.0_f32, 0.0_f32, 0.0_f32), (1.0, -1.0, 1.0, 0.0), (1.0, 1.0, 1.0, 1.0), (-1.0, 1.0, 0.0, 1.0)] {
+                    let f = 1.0 + k * (sx * tilt.x + sy * tilt.y);
+                    let corner = pic.center() + vec2(sx * pic.width() * 0.5, sy * pic.height() * 0.5) * f;
+                    mesh.vertices.push(egui::epaint::Vertex { pos: corner, uv: pos2(u, v), color: col });
+                }
+                mesh.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
+                p.add(Shape::mesh(mesh));
+            }
         } else if !self.thumb_asked[key] {
             self.thumb_asked[key] = true;
             let _ = self.thumb_tx.send((effect as u8, level as u8));
@@ -2195,13 +2212,13 @@ impl eframe::App for EditorApp {
             }
 
             // ---- auto-hiding effects strip on the left
-            let pitch = 92.0;
+            let pitch = 82.0;
             let fx_h = (EFFECTS.len() as f32 * pitch + 50.0).min(h - 120.0);
-            let fx_final = Rect::from_min_size(pos2(area.left() + 14.0, area.top() + 72.0), vec2(120.0, fx_h));
+            let fx_final = Rect::from_min_size(pos2(area.left() + 14.0, area.top() + 72.0), vec2(100.0, fx_h));
             let was_open = self.fx_rect.is_positive();
             let zone = Rect::from_min_max(
                 pos2(area.left(), fx_final.top()),
-                pos2(if was_open { fx_final.right() + if self.fx_sub.is_some() { 140.0 } else { 12.0 } } else { area.left() + 56.0 }, fx_final.bottom()),
+                pos2(if was_open { fx_final.right() + if self.fx_sub.is_some() { 124.0 } else { 12.0 } } else { area.left() + 56.0 }, fx_final.bottom()),
             );
             let kb_now = ctx.input(|i| i.time) < self.fx_kb_until;
             if kb_now { ctx.request_repaint_after(std::time::Duration::from_millis(120)); }
@@ -2217,7 +2234,7 @@ impl eframe::App for EditorApp {
                 paint.rect_filled(pill, 2.0, white(110).gamma_multiply(1.0 - t));
             }
             if t > 0.01 {
-                let fr = fx_final.translate(vec2((t - 1.0) * 140.0, 0.0));
+                let fr = fx_final.translate(vec2((t - 1.0) * 120.0, 0.0));
                 paint.rect_filled(fr, 16.0, glass_bar.gamma_multiply(t));
                 // sparkle icon
                 let c = pos2(fr.left() + 25.0, fr.top() + 22.0);
@@ -2270,14 +2287,30 @@ impl eframe::App for EditorApp {
                             if resp.secondary_clicked() && i != 0 {
                                 self.fx_sub = if self.fx_sub == Some(i as u8) { None } else { Some(i as u8) };
                             }
-                            let pic = Rect::from_center_size(pos2(row.center().x, row.top() + 36.0), vec2(84.0, 63.0));
+                            let pic = Rect::from_center_size(pos2(row.center().x, row.top() + 31.0), vec2(72.0, 54.0));
                             let on = self.grade.effect == i as u8;
                             let p = ui.painter().clone();
-                            self.effect_tile(&p, pic, i, 1, on, resp.hovered(), 1.0);
+                            // carousel feel: whatever sits mid-list is biggest and brightest, rows fall away either side
+                            let dn = ((row.center().y - list.center().y).abs() / (pitch * 1.6)).min(1.0);
+                            let focus = 1.0 - dn * dn * (3.0 - 2.0 * dn);
+                            let hov = ui.ctx().animate_bool_with_time(egui::Id::new(("fx_hov", i)), resp.hovered(), 0.16);
+                            let hov = hov * hov * (3.0 - 2.0 * hov);
+                            let mut tilt = vec2(0.0, 0.0);
+                            if let Some(mp) = ui.ctx().input(|i| i.pointer.hover_pos()) {
+                                if resp.hovered() {
+                                    tilt = ((mp - pic.center()) / (pic.size() * 0.5)).clamp(vec2(-1.0, -1.0), vec2(1.0, 1.0));
+                                }
+                            }
+                            tilt.x = ui.ctx().animate_value_with_time(egui::Id::new(("fx_tx", i)), tilt.x, 0.1);
+                            tilt.y = ui.ctx().animate_value_with_time(egui::Id::new(("fx_ty", i)), tilt.y, 0.1);
+                            self.tile_scale = (0.94 + 0.16 * focus) * (1.0 + 0.07 * hov);
+                            self.tile_tilt = tilt;
+                            let dim = 0.62 + 0.38 * focus;
+                            self.effect_tile(&p, pic, i, 1, on, resp.hovered(), dim);
                             if kb_now && self.fx_cursor == i && !on {
                                 p.rect_stroke(pic.expand(2.0), 0.0, Stroke::new(1.0_f32, white(110)), StrokeKind::Outside);
                             }
-                            p.text(pos2(row.center().x, row.top() + 80.0), Align2::CENTER_CENTER, *name, sans(11.0), white(if on { 255 } else { 200 }));
+                            p.text(pos2(row.center().x, row.top() + 69.0), Align2::CENTER_CENTER, *name, sans(11.0), white(if on { 255 } else { 200 }).gamma_multiply(dim));
                         }
                     });
                 self.fx_offset = scrolled.state.offset.y;
@@ -2294,12 +2327,12 @@ impl eframe::App for EditorApp {
                 let fade = (st * 1.5).min(1.0) * t;
                 let sub_h = 3.0 * pitch + 46.0;
                 let sub_top = (fx_final.center().y - sub_h * 0.5).clamp(area.top() + 8.0, (area.bottom() - sub_h - 8.0).max(area.top() + 8.0));
-                let sr = Rect::from_min_size(pos2(fx_final.right() + 8.0 - (1.0 - slide) * 22.0, sub_top), vec2(120.0, sub_h));
+                let sr = Rect::from_min_size(pos2(fx_final.right() + 8.0 - (1.0 - slide) * 22.0, sub_top), vec2(108.0, sub_h));
                 paint.rect_filled(sr, 16.0, glass_bar.gamma_multiply(fade));
                 paint.text(pos2(sr.center().x, sr.top() + 20.0), Align2::CENTER_CENTER, EFFECTS[e], semibold(12.0), white(240).gamma_multiply(fade));
                 for level in 0..3usize {
                     let row = Rect::from_min_size(pos2(sr.left(), sr.top() + 38.0 + level as f32 * pitch), vec2(sr.width(), pitch));
-                    let pic = Rect::from_center_size(pos2(row.center().x, row.top() + 36.0), vec2(84.0, 63.0));
+                    let pic = Rect::from_center_size(pos2(row.center().x, row.top() + 31.0), vec2(72.0, 54.0));
                     let mut hovered = false;
                     if self.fx_sub.is_some() {
                         let resp = ui.interact(row, egui::Id::new(("fx_level", level)), Sense::click());
@@ -2312,8 +2345,10 @@ impl eframe::App for EditorApp {
                         }
                     }
                     let on = self.grade.effect == e as u8 && self.grade.strength == level as u8;
+                    let hov = ctx.animate_bool_with_time(egui::Id::new(("sub_hov", level)), hovered, 0.16);
+                    self.tile_scale = 1.0 + 0.07 * hov * hov * (3.0 - 2.0 * hov);
                     self.effect_tile(&paint, pic, e, level, on, hovered, fade);
-                    paint.text(pos2(row.center().x, row.top() + 80.0), Align2::CENTER_CENTER, variant_label(e, level), sans(10.0), white(if on { 255 } else { 200 }).gamma_multiply(fade));
+                    paint.text(pos2(row.center().x, row.top() + 69.0), Align2::CENTER_CENTER, variant_label(e, level), sans(10.0), white(if on { 255 } else { 200 }).gamma_multiply(fade));
                 }
             }
 
