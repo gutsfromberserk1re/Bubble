@@ -2,7 +2,6 @@
 //! which the transparent acrylic window relies on.
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
-use wgpu::util::DeviceExt;
 
 struct Gpu {
     device: wgpu::Device,
