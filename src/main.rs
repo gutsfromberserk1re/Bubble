@@ -1384,6 +1384,13 @@ impl eframe::App for EditorApp {
         if self.crop_mode && ctx.input(|i| i.key_pressed(Key::Enter) || i.key_pressed(Key::Escape)) {
             self.crop_mode = false;
         }
+        // Shift+W zooms in, Shift+S zooms out (hold to keep going)
+        let (zin, zout) = ctx.input(|i| {
+            let plain = i.modifiers.shift && !i.modifiers.command && !i.modifiers.alt;
+            (plain && i.key_pressed(Key::W), plain && i.key_pressed(Key::S))
+        });
+        if zin { self.zoom = (self.zoom * 1.12).clamp(0.25, 3.0); }
+        if zout { self.zoom = (self.zoom / 1.12).clamp(0.25, 3.0); }
         // arrows: up / down walk the effects, Enter applies, left / right change photo
         if !self.export_open && !was_crop {
             let now = ctx.input(|i| i.time);
