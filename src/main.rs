@@ -834,7 +834,6 @@ struct EditorApp {
     fx_off_anim: f32,
     fx_offset: f32,
     tile_scale: f32,      // one-shot inputs for effect_tile
-    tile_tilt: egui::Vec2,
     thumb_tx: Sender<(u8, u8)>,
     thumb_rx: Receiver<ThumbMsg>,
     fx_rect: Rect,
@@ -939,7 +938,6 @@ impl EditorApp {
             fx_off_anim: 0.0,
             fx_offset: 0.0,
             tile_scale: 1.0,
-            tile_tilt: egui::Vec2::ZERO,
             thumb_tx,
             thumb_rx,
             fx_rect: Rect::NOTHING,
@@ -1097,7 +1095,6 @@ impl EditorApp {
     #[allow(clippy::too_many_arguments)]
     fn effect_tile(&mut self, p: &Painter, pic: Rect, effect: usize, level: usize, on: bool, hovered: bool, fade: f32) {
         let sc = std::mem::replace(&mut self.tile_scale, 1.0);
-        let tilt = std::mem::replace(&mut self.tile_tilt, egui::Vec2::ZERO);
         let pic = Rect::from_center_size(pic.center(), pic.size() * sc);
         p.rect_filled(pic, 2.0, rgba(0, 0, 0, 55).gamma_multiply(fade));
         if hovered {
@@ -1105,19 +1102,10 @@ impl EditorApp {
         }
         let key = effect * 3 + level;
         if let Some(tex) = &self.thumbs[key] {
-            // parallax: the frame stays put, the picture drifts inside it (a rounded rect keeps the edge anti-aliased)
-            let k = 0.045;
-            let tuv = Rect::from_min_max(
-                pos2(k + tilt.x * k, k + tilt.y * k),
-                pos2(1.0 - k + tilt.x * k, 1.0 - k + tilt.y * k),
-            );
-            p.add(Shape::Rect(egui::epaint::RectShape::filled(pic, 2.0, Color32::WHITE.gamma_multiply(fade)).with_texture(tex.id(), tuv)));
+            let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+            p.add(Shape::Rect(egui::epaint::RectShape::filled(pic, 2.0, Color32::WHITE.gamma_multiply(fade)).with_texture(tex.id(), uv)));
             if on {
-                // the selection frame belongs to the card: it sits a little further back, so it drifts with the picture
-                let off = -tilt * k * pic.size() * 1.6;
-                let ring = pic.expand(3.5).translate(off);
-                p.rect_stroke(ring, 4.0, Stroke::new(2.5_f32, white(80).gamma_multiply(fade)), StrokeKind::Middle);
-                p.rect_stroke(ring.shrink(1.25), 3.0, Stroke::new(0.8_f32, white(60).gamma_multiply(fade)), StrokeKind::Middle);
+                p.rect_stroke(pic.expand(2.5), 3.5, Stroke::new(1.0_f32, white(150).gamma_multiply(fade)), StrokeKind::Middle);
             }
         } else if !self.thumb_asked[key] {
             self.thumb_asked[key] = true;
@@ -2137,9 +2125,9 @@ impl eframe::App for EditorApp {
 
             // ---- 7. Auto-hiding filmstrip with + import button ------------------------------
             let n = self.filmstrip.len();
-            let strip_h = 78.0;
-            let cell_h: f32 = 50.0;
-            let cell = vec2((cell_h * 16.0 / 9.0).round(), cell_h); // 16:9
+            let strip_h = 82.0;
+            let cell_h: f32 = 56.0;
+            let cell = vec2((cell_h * 4.0 / 3.0).round(), cell_h); // 4:3
             let cell_pitch = cell.x + 10.0;
             let content_w = (n + 1) as f32 * cell_pitch - 10.0;
             let strip_w = (stage_w * 0.647).clamp(340.0, 760.0).min(stage_w);
@@ -2228,7 +2216,7 @@ impl eframe::App for EditorApp {
                     }
                 }
 
-                // 16:9 import tile: centred when empty, after the last photo otherwise
+                // 4:3 import tile: centred when empty, after the last photo otherwise
                 let plus_r = Rect::from_min_size(pos2(x0 + n as f32 * cell_pitch, top), cell);
                 let mut plus_clicked = false;
                 let mut pt = 0.0;
@@ -2338,16 +2326,7 @@ impl eframe::App for EditorApp {
                             let focus = 1.0 - dn * dn * (3.0 - 2.0 * dn);
                             let hov = ui.ctx().animate_bool_with_time(egui::Id::new(("fx_hov", i)), resp.hovered() || (kb_now && self.fx_cursor == i), 0.16);
                             let hov = hov * hov * (3.0 - 2.0 * hov);
-                            let mut tilt = vec2(0.0, 0.0);
-                            if let Some(mp) = ui.ctx().input(|i| i.pointer.hover_pos()) {
-                                if resp.hovered() {
-                                    tilt = ((mp - pic.center()) / (pic.size() * 0.5)).clamp(vec2(-1.0, -1.0), vec2(1.0, 1.0));
-                                }
-                            }
-                            tilt.x = ui.ctx().animate_value_with_time(egui::Id::new(("fx_tx", i)), tilt.x, 0.1);
-                            tilt.y = ui.ctx().animate_value_with_time(egui::Id::new(("fx_ty", i)), tilt.y, 0.1);
                             self.tile_scale = (0.94 + 0.16 * focus) * (1.0 + 0.07 * hov);
-                            self.tile_tilt = tilt;
                             let dim = 0.62 + 0.38 * focus;
                             self.effect_tile(&p, pic, i, 1, on, resp.hovered(), dim);
                             p.text(pos2(row.center().x, row.top() + 69.0), Align2::CENTER_CENTER, *name, if on { semibold(11.0) } else { sans(11.0) }, white(if on { 255 } else { 190 }).gamma_multiply(dim));
