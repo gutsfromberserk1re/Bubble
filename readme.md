@@ -8,8 +8,8 @@ Big effect library.
 
 <br>
 
-<a href="https://github.com/OWNER/REPO/releases/latest">
-  <img src="assets/download.svg" alt="Download Candela for Windows" width="264">
+<a href="https://github.com/gutsfromberserk1re/Bubble/releases/download/1.0/candela-windows-x64.7.zip">
+  <img src="" alt="Download" width="264">
 </a>
 
-<img width="1380" height="779" alt="{A845F372-E1A0-4DE3-8AAA-A4800FDE50DA}" src="https://github.com/gutsfromberserk1re/Bubble/releases/download/1.0/candela-windows-x64.7.zip" />
+<img width="1380" height="779" alt="image" src="https://github.com/user-attachments/assets/8e02b758-26ef-4451-bdaa-ae6f7cd690ca" />
