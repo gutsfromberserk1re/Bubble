@@ -158,21 +158,6 @@ fn curl_arrow(p: &Painter, c: Pos2, flip: bool, col: Color32) {
     arrow_head(p, at(-5.5, -1.0), vec2(-sx, 0.0), 3.6, col);
 }
 
-/// Reset: an open circle with a solid arrowhead, turning anticlockwise.
-fn reset_icon(p: &Painter, c: Pos2, col: Color32) {
-    let r = 5.2_f32;
-    let at = |deg: f32| {
-        let a = deg.to_radians();
-        c + vec2(a.cos(), a.sin()) * r
-    };
-    round_line(p, (0..=28).map(|i| at(-120.0 - i as f32 / 28.0 * 285.0)).collect(), col);
-    let a = (-50.0_f32).to_radians();
-    let dir = vec2(a.sin(), -a.cos());
-    let n = vec2(-dir.y, dir.x);
-    let base = at(-50.0) + dir * 0.6;
-    p.add(Shape::convex_polygon(vec![base + dir * 3.4, base + n * 2.9, base - n * 2.9], col, Stroke::NONE));
-}
-
 fn folder_icon(p: &Painter, c: Pos2, col: Color32) {
     let (l, r, t, b) = (c.x - 8.0, c.x + 8.0, c.y - 5.5, c.y + 6.0);
     let pts = vec![
@@ -833,6 +818,7 @@ struct EditorApp {
     fx_anim: bool,        // list is gliding to the cursor
     fx_off_anim: f32,
     fx_offset: f32,
+    wheel_anim: [bool; 3], // wheel dots gliding back to centre
     tile_scale: f32,      // one-shot inputs for effect_tile
     thumb_tx: Sender<(u8, u8)>,
     thumb_rx: Receiver<ThumbMsg>,
@@ -937,6 +923,7 @@ impl EditorApp {
             fx_anim: false,
             fx_off_anim: 0.0,
             fx_offset: 0.0,
+            wheel_anim: [false; 3],
             tile_scale: 1.0,
             thumb_tx,
             thumb_rx,
@@ -1319,11 +1306,23 @@ fn lr_slider(
     if resp.drag_started() {
         undo_history.push((grade, crop));
     }
+    let rst = resp.id.with("rst");
+    let gliding: bool = ui.ctx().data(|d| d.get_temp(rst).unwrap_or(false));
+    if gliding {
+        let ease = 1.0 - (-ui.ctx().input(|i| i.stable_dt.min(0.05)) * 14.0).exp();
+        *val += (default - *val) * ease;
+        if (*val - default).abs() < (max - min) * 0.002 {
+            *val = default;
+            ui.ctx().data_mut(|d| d.insert_temp(rst, false));
+        }
+        ui.ctx().request_repaint();
+        changed = true;
+    }
     if resp.double_clicked() {
         undo_history.push((grade, crop));
-        *val = default;
-        changed = true;
+        ui.ctx().data_mut(|d| d.insert_temp(rst, true));
     } else if resp.dragged() || resp.clicked() {
+        ui.ctx().data_mut(|d| d.insert_temp(rst, false));
         if let Some(pos) = resp.interact_pointer_pos() {
             if track_r > track_l {
                 let nt = ((pos.x - track_l) / (track_r - track_l)).clamp(0.0, 1.0);
@@ -1406,6 +1405,16 @@ impl eframe::App for EditorApp {
         }
 
         let ease = 1.0 - (-ctx.input(|i| i.stable_dt.min(0.05)) * 14.0).exp();
+        for (w, anim) in self.grade.wheels.iter_mut().zip(self.wheel_anim.iter_mut()) {
+            if *anim {
+                w[1] *= 1.0 - ease;
+                if w[1] < 0.4 {
+                    *w = [0.0; 2];
+                    *anim = false;
+                }
+                ctx.request_repaint();
+            }
+        }
         let targets = [&self.hist.0, &self.hist.1, &self.hist.2];
         let mut moving = false;
         for (shown, target) in self.hist_shown.iter_mut().zip(targets) {
@@ -1854,20 +1863,6 @@ impl eframe::App for EditorApp {
                     sec_hdr(ui, "Color Grading", &mut self.open_wheels);
                     collapse(ui, "wheels", self.open_wheels, |ui| {
                         let wfull = ui.available_width();
-                        let (top, _) = ui.allocate_exact_size(vec2(wfull, 22.0), Sense::hover());
-                        let reset_r = Rect::from_min_max(pos2(top.right() - 26.0, top.top()), top.max);
-                        let reset = ui.interact(reset_r, egui::Id::new("wheel_reset"), Sense::click());
-                        let dirty = self.grade.wheels != [[0.0; 2]; 3];
-                        if reset.hovered() && dirty { ui.ctx().set_cursor_icon(CursorIcon::PointingHand); }
-                        let ht = hv(ui.ctx(), "wheel_reset", reset.hovered() && dirty);
-                        ui.painter().rect_filled(reset_r, 7.0, tint(lerp_a(0, 24, ht)));
-                        let col = white(if !dirty { 70 } else { lerp_a(180, 250, ht) });
-                        reset_icon(ui.painter(), reset_r.center(), col);
-                        if reset.clicked() && self.grade.wheels != [[0.0; 2]; 3] {
-                            self.history.push((self.grade, self.crop));
-                            self.grade.wheels = [[0.0; 2]; 3];
-                        }
-
                         let col_w = wfull / 3.0;
                         let r = (col_w * 0.5 - 4.0).min(36.0);
                         let (row, _) = ui.allocate_exact_size(vec2(wfull, r * 2.0 + 44.0), Sense::hover());
@@ -1880,8 +1875,9 @@ impl eframe::App for EditorApp {
                                 self.history.push((self.grade, self.crop));
                             }
                             if resp.double_clicked() {
-                                self.grade.wheels[i] = [0.0; 2];
+                                self.wheel_anim[i] = true;
                             } else if resp.dragged() || resp.clicked() {
+                                self.wheel_anim[i] = false;
                                 if let Some(pp) = resp.interact_pointer_pos() {
                                     let d = pp - c;
                                     let hue = d.x.atan2(-d.y).to_degrees().rem_euclid(360.0);
@@ -2321,15 +2317,11 @@ impl eframe::App for EditorApp {
                             let pic = Rect::from_center_size(pos2(row.center().x, row.top() + 31.0), vec2(72.0, 54.0));
                             let on = self.grade.effect == i as u8;
                             let p = ui.painter().clone();
-                            // carousel feel: whatever sits mid-list is biggest and brightest, rows fall away either side
-                            let dn = ((row.center().y - list.center().y).abs() / (pitch * 1.6)).min(1.0);
-                            let focus = 1.0 - dn * dn * (3.0 - 2.0 * dn);
                             let hov = ui.ctx().animate_bool_with_time(egui::Id::new(("fx_hov", i)), resp.hovered() || (kb_now && self.fx_cursor == i), 0.16);
                             let hov = hov * hov * (3.0 - 2.0 * hov);
-                            self.tile_scale = (0.94 + 0.16 * focus) * (1.0 + 0.07 * hov);
-                            let dim = 0.62 + 0.38 * focus;
-                            self.effect_tile(&p, pic, i, 1, on, resp.hovered(), dim);
-                            p.text(pos2(row.center().x, row.top() + 69.0), Align2::CENTER_CENTER, *name, if on { semibold(11.0) } else { sans(11.0) }, white(if on { 255 } else { 190 }).gamma_multiply(dim));
+                            self.tile_scale = 1.0 + 0.07 * hov;
+                            self.effect_tile(&p, pic, i, 1, on, resp.hovered(), 1.0);
+                            p.text(pos2(row.center().x, row.top() + 69.0), Align2::CENTER_CENTER, *name, if on { semibold(11.0) } else { sans(11.0) }, white(if on { 255 } else { 190 }));
                         }
                     });
                 self.fx_offset = scrolled.state.offset.y;
