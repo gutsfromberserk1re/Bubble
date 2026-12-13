@@ -2138,7 +2138,7 @@ impl eframe::App for EditorApp {
             // ---- 7. Auto-hiding filmstrip with + import button ------------------------------
             let n = self.filmstrip.len();
             let strip_h = 78.0;
-            let cell_h = 50.0;
+            let cell_h: f32 = 50.0;
             let cell = vec2((cell_h * 16.0 / 9.0).round(), cell_h); // 16:9
             let cell_pitch = cell.x + 10.0;
             let content_w = (n + 1) as f32 * cell_pitch - 10.0;
